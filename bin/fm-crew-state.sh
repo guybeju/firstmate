@@ -190,9 +190,9 @@
 #   3. Reconcile the status log through fm-classify-lib.sh's status_current_line:
 #      open decisions survive unrelated events and continuation prose cannot
 #      hide a declaration. Ship/scout terminal declarations supersede stale log
-#      decisions, and a resolved line after the ship's or scout's own newest
-#      line, a terminal done or failed, leaves that line as the current
-#      declaration. If it says needs-decision/blocked but
+#      decisions, and a resolved line after a ship's or scout's terminal done or
+#      failed leaves that line current (status_current_line owns the rule).
+#      If it says needs-decision/blocked but
 #      the run-step shows the run moved on, the log is deterministically stale and
 #      is flagged superseded. A genuinely parked run plus a needs-decision log
 #      agree, and are reported as parked. A `blocked:` line that reports a
@@ -384,24 +384,6 @@ map_log_state() {  # <line>
 
 LOG_LINE=$(status_current_line "$LOG" "$KIND")
 LOG_VERB=$(status_line_verb "$LOG_LINE")
-# A resolved line closes the keyed decision it names and declares nothing about
-# the worker, so when the newest line the ship or scout itself wrote is its
-# terminal done or failed, a resolved line after it leaves that terminal line
-# as the current declaration. Any other newest worker line keeps the reading
-# status_current_line gives.
-if [ "$LOG_VERB" = "${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}" ]; then
-  case "$KIND" in
-    ship|scout)
-      CREW_LINE=$(last_crew_status_line "$LOG")
-      case "$(status_line_verb "$CREW_LINE")" in
-        done|failed)
-          LOG_LINE=$CREW_LINE
-          LOG_VERB=$(status_line_verb "$LOG_LINE")
-          ;;
-      esac
-      ;;
-  esac
-fi
 
 # --- remote secondmate: the true source is the remote endpoint ---------------
 # A remote mate's recorded worktree and backend target live on its own host, so
