@@ -30,7 +30,9 @@
 #   (g) no run + semantic idle falls to the status-log verb       -> status-log
 #   (h) dead pane: no run -> unknown/none; with a run -> run-step (not the shell);
 #       no run and a terminal log a finished worker left (an accepted done, or
-#       failed) -> that state from the status log, naming the closed endpoint
+#       failed) -> that state from the status log, naming the closed endpoint;
+#       a resolved line after that terminal line keeps it, and a busy or
+#       unknown verdict over a pane whose agent is gone reads the same way
 #   (i) kind=scout skips the run lookup                           -> pane/status-log
 #   (j) torn-down worktree / missing meta                         -> unknown/none
 #   (k) crew_is_provably_working end-to-end over the REAL helper (not a canned
@@ -254,6 +256,15 @@ case "${1:-}" in
     fi ;;
   display-message)
     [ "${FM_FAKE_TMUX_MISSING:-0}" = 1 ] && exit 1
+    # FM_FAKE_TMUX_PANE_COMMAND names the pane's foreground command (a bare
+    # shell after its agent exited, or the agent itself); the pane tty then
+    # reads empty so the process-group read has nothing to add.
+    if [ -n "${FM_FAKE_TMUX_PANE_COMMAND:-}" ]; then
+      case "$*" in
+        *'#{pane_current_command}'*) printf '%s\n' "$FM_FAKE_TMUX_PANE_COMMAND" ;;
+      esac
+      exit 0
+    fi
     printf '%%1\n' ;;
   capture-pane)
     [ "${FM_FAKE_TMUX_MISSING:-0}" = 1 ] && exit 1
@@ -367,6 +378,7 @@ reset_fakes() {
   FM_FAKE_TMUX_MISSING=0
   FM_FAKE_TMUX_WINDOW_GONE=0
   FM_FAKE_TMUX_UNREADABLE=0
+  FM_FAKE_TMUX_PANE_COMMAND=
   FM_FAKE_HERDR_BUSY=0
   FM_FAKE_HERDR_MISSING=0
   FM_FAKE_HERDR_READ_FAIL=0
@@ -402,6 +414,7 @@ reset_fakes() {
   FM_FAKE_STATUS_APPEND_MARKER=""
   FM_FAKE_STATUS_APPEND_LINE=""
   export FM_FAKE_AXI_STATUS FM_FAKE_AXI_STATUS_RUN FM_FAKE_RUNS_LIST FM_FAKE_BUSY FM_FAKE_BUSY_TEXT FM_FAKE_TMUX_MISSING FM_FAKE_TMUX_WINDOW_GONE FM_FAKE_TMUX_UNREADABLE
+  export FM_FAKE_TMUX_PANE_COMMAND
   export FM_FAKE_HERDR_BUSY FM_FAKE_HERDR_MISSING FM_FAKE_HERDR_READ_FAIL FM_FAKE_HERDR_HUSK FM_FAKE_HERDR_AGENT_STATUS FM_FAKE_HERDR_PROCESS FM_FAKE_HERDR_SHELL_PID FM_FAKE_CI_LOGS
   export FM_FAKE_DAEMON_DOWN FM_FAKE_DAEMON_TIMEOUT FM_FAKE_DAEMON_PROBE_LOG FM_FAKE_AXI_HOME
   export FM_FAKE_DAEMON_OUTPUT
@@ -3500,6 +3513,135 @@ test_dead_window_nonterminal_line_stays_unknown() {
   assert_contains "$out" "source: none" "a non-terminal line is not read from the status log"
   assert_contains "$out" "backend target gone: fm:fm-feat-fin-paused" "the unknown reading keeps its reason"
   pass "a dead endpoint over a non-terminal line stays unknown"
+}
+
+# A resolved line closes the keyed decision it names; landing after a finished
+# worker's terminal line, it is not that worker's current declaration.
+test_resolved_after_done_keeps_done_over_dead_endpoint() {
+  reset_fakes
+  local d; d=$(new_case resolved-after-done)
+  write_finished_direct_pr_case "$d" feat-fin-resolved \
+    'needs-decision [key=color]: pick the widget color'
+  printf '%s\n' 'done [at=1795800000]: PR https://github.com/o/r/pull/11' \
+    'resolved [key=color]: went with blue' >> "$d/state/feat-fin-resolved.status"
+  FM_FAKE_TMUX_MISSING=1
+  local out; out=$(run_crew_state "$d" feat-fin-resolved)
+  assert_contains "$out" "state: done" "a resolved line after an accepted done keeps the done"
+  assert_contains "$out" "source: status-log" "the done comes from the worker's own report"
+  assert_contains "$out" "PR https://github.com/o/r/pull/11" "the done detail is the done line's, not the resolution's"
+  assert_not_contains "$out" "went with blue" "the resolution prose is not the current declaration"
+  pass "a resolved line after an accepted done keeps done over a dead endpoint"
+}
+
+test_resolved_after_failed_keeps_failed_over_idle_pane() {
+  reset_fakes
+  local d; d=$(new_case resolved-after-failed)
+  write_finished_direct_pr_case "$d" feat-fin-resolved-failed \
+    'failed [at=1795800000]: the migration cannot run on this schema' "harness=claude"
+  printf '%s\n' 'resolved [key=access]: access granted' >> "$d/state/feat-fin-resolved-failed.status"
+  arm_idle_record "$d/state" feat-fin-resolved-failed
+  local out; out=$(run_crew_state "$d" feat-fin-resolved-failed)
+  assert_contains "$out" "state: failed" "a resolved line after failed keeps the failed"
+  assert_contains "$out" "the migration cannot run on this schema" "the failed detail keeps its reason"
+  assert_not_contains "$out" "access granted" "the resolution prose is not the current declaration"
+  pass "a resolved line after failed keeps failed over an idle pane"
+}
+
+# A decision opened after the terminal line reopened the work: its resolution
+# ends that phase, and the reading stays what it is today.
+test_resolved_decision_after_done_stays_nonterminal() {
+  reset_fakes
+  local d; d=$(new_case resolved-after-later-decision)
+  write_finished_direct_pr_case "$d" feat-fin-reopened \
+    'done [at=1795800000]: PR https://github.com/o/r/pull/12'
+  printf '%s\n' 'needs-decision [key=rename]: rename the flag too?' \
+    'resolved [key=rename]: yes, rename it' >> "$d/state/feat-fin-reopened.status"
+  FM_FAKE_TMUX_MISSING=1
+  local out; out=$(run_crew_state "$d" feat-fin-reopened)
+  assert_contains "$out" "state: unknown" "a decision opened after done is no longer the terminal line"
+  assert_contains "$out" "source: none" "the reopened phase is not read from the status log"
+  assert_contains "$out" "backend target gone: fm:fm-feat-fin-reopened" "the unknown reading keeps its reason"
+  pass "a resolved decision opened after done keeps the non-terminal reading"
+}
+
+# A busy record outlives an agent that exited before it could post its closing
+# event: the pane is still there, but its foreground is a bare shell.
+write_shell_only_pane_case() {  # <case-dir> <id> <status-line>
+  write_finished_direct_pr_case "$@" "harness=claude"
+  FM_FAKE_TMUX_PANE_COMMAND=zsh
+}
+
+arm_busy_record() {  # <state-dir> <id>
+  local gen
+  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$1" "$2")
+  "$ROOT/bin/fm-busy-event.sh" apply "$1" "$2" busy --gen "$gen" \
+    --source claude-hook --event user-prompt-submit
+}
+
+test_stale_busy_record_over_shell_pane_is_not_working() {
+  reset_fakes
+  local d; d=$(new_case stale-busy-shell)
+  write_shell_only_pane_case "$d" feat-stale-busy 'working [at=1795800000]: implementing the widget'
+  arm_busy_record "$d/state" feat-stale-busy
+  local out; out=$(run_crew_state "$d" feat-stale-busy)
+  assert_contains "$out" "state: unknown" "a busy record over a shell-only pane is not a live state"
+  assert_contains "$out" "source: none" "a stale busy record is not a pane state source"
+  assert_contains "$out" "backend target gone: fm:fm-feat-stale-busy (agent gone, pane shell remains)" \
+    "the stale record reads what a dead endpoint reads"
+  assert_not_contains "$out" "harness busy" "a stale busy record must not report working"
+  # The control: the same record with the agent still in the foreground is busy.
+  FM_FAKE_TMUX_PANE_COMMAND=claude
+  out=$(run_crew_state "$d" feat-stale-busy)
+  assert_contains "$out" "state: working" "the same record with a live agent still reads working"
+  assert_contains "$out" "harness busy (claude-hook)" "the live reading names its semantic source"
+  pass "a stale busy record over a shell-only pane does not read working"
+}
+
+test_stale_busy_record_over_shell_pane_reads_accepted_done() {
+  reset_fakes
+  local d; d=$(new_case stale-busy-done)
+  write_shell_only_pane_case "$d" feat-stale-done 'done [at=1795800000]: PR https://github.com/o/r/pull/13'
+  arm_busy_record "$d/state" feat-stale-done
+  local out; out=$(run_crew_state "$d" feat-stale-done)
+  assert_contains "$out" "state: done" "a finished worker's done outranks its stale busy record"
+  assert_contains "$out" "source: status-log" "the done comes from the worker's own report"
+  assert_contains "$out" "worker endpoint closed: backend target gone: fm:fm-feat-stale-done (agent gone, pane shell remains)" \
+    "the detail names the agent-free pane"
+  pass "a stale busy record over a shell-only pane reads the accepted done"
+}
+
+test_missing_busy_record_over_shell_pane_reads_failed() {
+  reset_fakes
+  local d; d=$(new_case missing-busy-failed)
+  write_shell_only_pane_case "$d" feat-stale-failed 'failed [at=1795800000]: upstream API removed'
+  local out; out=$(run_crew_state "$d" feat-stale-failed)
+  assert_contains "$out" "state: failed" "a failed worker with no busy record and no agent reads failed"
+  assert_contains "$out" "source: status-log" "the failed comes from the worker's own report"
+  assert_not_contains "$out" "harness state unavailable" "an agent-free pane is not an unreadable harness"
+  pass "an unreadable busy state over a shell-only pane reads the failed report"
+}
+
+test_herdr_stale_busy_record_over_shell_pane_is_not_working() {
+  command -v jq >/dev/null 2>&1 || { pass "herdr stale busy record test skipped without jq"; return; }
+  reset_fakes
+  local d; d=$(new_case herdr-stale-busy-record)
+  make_repo_on_branch "$d/wt" fm/feat-herdr-stale-rec
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/feat-herdr-stale-rec.meta" "window=default:w1:p2" "worktree=$d/wt" "kind=ship" \
+    "backend=herdr" "harness=claude"
+  printf 'working [at=1795800000]: implementing the widget\n' > "$d/state/feat-herdr-stale-rec.status"
+  FM_FAKE_TMUX_MISSING=1
+  FM_FAKE_HERDR_AGENT_STATUS=working
+  FM_FAKE_HERDR_PROCESS=shell
+  arm_busy_record "$d/state" feat-herdr-stale-rec
+  local out; out=$(run_crew_state "$d" feat-herdr-stale-rec)
+  assert_contains "$out" "state: unknown" "a busy record over a herdr shell-only pane is not a live state"
+  assert_contains "$out" "agent gone, pane shell remains" "the stale record reads what a dead endpoint reads"
+  assert_not_contains "$out" "state: working" "a stale busy record must not report working"
+  FM_FAKE_HERDR_PROCESS=agent
+  out=$(run_crew_state "$d" feat-herdr-stale-rec)
+  assert_contains "$out" "state: working" "the same record with a live harness process still reads working"
+  pass "a stale busy record over a herdr shell-only pane does not read working"
 }
 
 test_no_timeout_uses_perl_bound() {
@@ -6970,6 +7112,13 @@ test_unanswering_endpoint_accepted_done_reports_done
 test_herdr_husk_failed_reports_failed
 test_dead_window_unaccepted_done_stays_unknown
 test_dead_window_nonterminal_line_stays_unknown
+test_resolved_after_done_keeps_done_over_dead_endpoint
+test_resolved_after_failed_keeps_failed_over_idle_pane
+test_resolved_decision_after_done_stays_nonterminal
+test_stale_busy_record_over_shell_pane_is_not_working
+test_stale_busy_record_over_shell_pane_reads_accepted_done
+test_missing_busy_record_over_shell_pane_reads_failed
+test_herdr_stale_busy_record_over_shell_pane_is_not_working
 test_no_timeout_uses_perl_bound
 test_scout_skips_run_lookup
 test_torn_down_worktree
