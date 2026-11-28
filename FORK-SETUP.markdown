@@ -71,7 +71,9 @@ firstmate 本身的需求只在上游的文件寫一次，照那裡準備：
 - 遠端 second mate 的機器：只要 `jq`，不需要 `node`（第 8 節）。
 - `quota-axi` 對看板是選用的：主 home 沒有它時，「用量」面板寫「這台機器沒有 quota-axi，看不到 Claude 的用量。」，其他照常（[adapter](fm-board/spec/adapter.markdown) 第 3.1 節）。
   看板只顯示這台機器預設的那一個 Claude 帳號：在 shell 設的 `QUOTA_AXI_CLAUDE_PROFILES` 傳不到看板的 feed，遠端 second mate 那台的帳號也不顯示（[狀態數字](myshape/spec/status-metrics.markdown)「已知的限制」）。
-- `pnpm` 只有在 guybeju/myshape 開發看板時才要；`firefox` 只有跑 first mate 這一側的頁面測試時才要（[這一側的 handover](fm-board/spec/handover.markdown) 第 1 節）。裝起來用兩個都不需要。
+- `pnpm` 只有在 guybeju/myshape 開發看板時才要；`firefox` 只有跑 first mate 這一側的頁面測試時才要（[這一側的 handover](fm-board/spec/handover.markdown) 第 1 節）。
+  裝起來用兩個都不需要。
+  主 home 的 `bin/fm-dispatch-plan.sh machines` 拿每台和共用工具清單 [`dispatch-plan/common-tools.tsv`](dispatch-plan/common-tools.tsv) 比（第 6 步）；清單上的 `shellcheck` 只有跑 `bin/fm-lint.sh` 時才要，它的版本照 `bin/fm-lint.sh --required-version`，這一節不另外寫。
 
 **確認**：`node --version` 印出 22 以上，`jq --version` 有輸出；firstmate 自己的工具在第 4 步由啟動檢查確認。
 **不對時**：照上面兩個上游連結安裝；`node` 低於 22 時看板的指令會停下並說要升級（第 5 步）。
@@ -227,16 +229,18 @@ bin/fm-board.sh install-rules
 規則是 first mate 的，所以安裝的指令與範本（`fm-board/rules/`）都在 first mate 這一側。
 它們在 guybeju/myshape 的 `adapters/firstmate/fm-board/rules/` 寫，跟著釘住的副本進來。
 
-**確認**：輸出有 `captain.md：新增（v15）` 與 `captain-shared.md：新增（v5）`（已經裝過的是 `已更新` 或 `已是最新`）。
-之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v15）；captain-shared.md 和範本相同（v5）`。
+**確認**：輸出有 `captain.md：新增（v16）` 與 `captain-shared.md：新增（v5）`（已經裝過的是 `已更新` 或 `已是最新`）。
+之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v16）；captain-shared.md 和範本相同（v5）`。
 裝完重開主 first mate 的 session：規則在下一次 session 開始或下一次壓縮之後才生效（`install-rules` 自己也會印這一句）。
 重開的 session 的啟動摘要裡會有第 5 步說的那一行；服務一直開著時是 `看板服務：在跑`。
 
-主 home 的規則從 v15 起叫主 first mate 跑完 `bin/fm-dispatch-plan.sh order` 之後再跑 `bin/fm-dispatch-plan.sh machines`，照它的「該轉告」「該通知」做（[dispatch-plan 的說明](dispatch-plan/spec/dispatch-plan.markdown)第 10 節）。
+主 home 的規則從 v15 起叫主 first mate 跑完 `bin/fm-dispatch-plan.sh order` 之後再跑 `bin/fm-dispatch-plan.sh machines`，照它的「該轉告」「該通知」做，v16 起也照「放到別台」做（[dispatch-plan 的說明](dispatch-plan/spec/dispatch-plan.markdown)第 10 節）。
+項目要特定的作業系統、機器、共用清單以外的工具、另一個 clone 或登入時，在項目內文寫 `needs:` 行，一行一個；沒寫的項目只需要共用工具清單與它自己 repo 的 clone（[dispatch-plan 的說明](dispatch-plan/spec/dispatch-plan.markdown)第 10.1 節）。
 要 `machines` 算出每個專案還能派幾個，每台機器最上層的 home 在 `config/project-capacity` 寫那台每個專案同時能跑幾個 worker；檔的格式在 [configuration「Project capacity」](docs/configuration.md#project-capacity-configproject-capacity)。
 這個檔是選用的：有排隊的項目卻沒寫上限的專案，`machines` 印 `<專案>：這台沒有設上限（config/project-capacity），下一個：…`，派工照常。
 **確認**：在主 home 跑 `bin/fm-dispatch-plan.sh machines`，每台機器一個區塊，第一行是 `<機器名>（<home>、…）：可以加（rule-v1）。` 接著負載、記憶體與磁碟（忙的時候是 `先等`，讀不到時是 `不知道`，括號裡寫原因）；寫了上限的專案各一行 `<專案>：上限 <n>，佔用 <m>，還能派 <k>。`（沒有位子時是 `滿了。`）。
-最後的「環境差異」是每台和共用工具清單（`dispatch-plan/common-tools.tsv`）比的差距，寫成要補的事；清單上的 `pnpm` 與 `firefox` 只有開發與跑頁面測試時才要（第 1 步），`shellcheck` 只有跑 `bin/fm-lint.sh` 時才要；沒裝不影響看板與派工。
+最後的「環境差異」是每台和共用工具清單（`dispatch-plan/common-tools.tsv`）比的差距，寫成要補的事；清單上的 `pnpm` 與 `firefox` 只有開發與跑頁面測試時才要（第 1 步），`shellcheck` 只有跑 `bin/fm-lint.sh` 時才要。
+它們沒裝不影響看板，`order` 派工的順序也不變；但清單對每個項目都算，所以「放到別台」列出的項目在缺它們的那台，沒有被項目宣告的 `needs:` 排除時是 `補齊後可以`，差距寫成 `裝 <工具>`，要 captain 同意。
 
 **不對時**：
 
