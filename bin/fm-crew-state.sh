@@ -213,7 +213,11 @@
 #      proven historical head, or kind=scout): fall back to the recorded
 #      backend's pane busy state, then the resolved status declaration
 #      when its verb maps to a recognized run-state. Decision-only events such as
-#      `resolved` never become current state or detail.
+#      `resolved` never become current state or detail. A busy or unknown
+#      busy verdict over a readable tmux, herdr, rex, or t3code pane whose
+#      recovery-grade classifier answers dead or missing reads as rule 5's dead
+#      endpoint: the busy record outlived an agent that exited without posting
+#      its closing event.
 #   5. Missing meta or torn-down worktree: report unknown · none. If no run is
 #      attributed to this crew, a dead endpoint also reports unknown · none rather
 #      than trusting a stale status log, unless the log's current declaration is
@@ -1594,6 +1598,15 @@ emit_closed_endpoint() {  # <unknown-reason> [terminal-endpoint-detail]
   emit unknown none "$reason"
 }
 
+# The death-class verdicts of a recovery-grade classifier (the fallback below
+# owns what each one means); any other verdict returns to the caller.
+emit_agent_gone() {  # <agent-state>
+  case "$1" in
+    missing) emit_closed_endpoint "backend target gone: $BACKEND_TARGET" ;;
+    dead) emit_closed_endpoint "backend target gone: $BACKEND_TARGET (agent gone, pane shell remains)" ;;
+  esac
+}
+
 [ -n "$BACKEND_TARGET" ] || emit unknown none "no backend target recorded"
 if ! pane_readable "$BACKEND_TARGET"; then
   # A failed probe is not itself evidence the pane is gone: the herdr CLI can
@@ -1632,11 +1645,8 @@ if ! pane_readable "$BACKEND_TARGET"; then
   case "$TASK_BACKEND:$AGENT_STATE" in
     tmux:alive|herdr:alive|rex:alive|t3code:alive)
       ;;
-    tmux:missing|herdr:missing|rex:missing|t3code:missing)
-      emit_closed_endpoint "backend target gone: $BACKEND_TARGET"
-      ;;
-    tmux:dead|herdr:dead|rex:dead|t3code:dead)
-      emit_closed_endpoint "backend target gone: $BACKEND_TARGET (agent gone, pane shell remains)"
+    tmux:missing|herdr:missing|rex:missing|t3code:missing|tmux:dead|herdr:dead|rex:dead|t3code:dead)
+      emit_agent_gone "$AGENT_STATE"
       ;;
     tmux:*|herdr:*|rex:*|t3code:*)
       emit_closed_endpoint "backend unreachable ($TASK_BACKEND endpoint state: $AGENT_STATE)" \
@@ -1653,8 +1663,18 @@ fi
 # Only an exact busy verdict reports working here, and only an exact idle
 # verdict permits the status-log fallback below. Missing, malformed, stale, or
 # unverified semantic state remains unknown.
+# A busy record outlives an agent that exited before posting its closing event,
+# and a missing or stale one says nothing about the agent either, so before a
+# busy or unknown reading the classifier-backed backends' recovery-grade
+# classifier is asked whether the readable pane still holds an agent. Only its
+# death-class verdict changes the reading, to what a dead endpoint reads above;
+# alive and every uncertain verdict keep the busy-state reading.
 if [ "$KIND" != secondmate ]; then
   BUSY_VERDICT=$(crew_busy_verdict "$BACKEND_TARGET")
+  case "${BUSY_VERDICT%% *}:$TASK_BACKEND" in
+    idle:*) ;;
+    *:tmux|*:herdr|*:rex|*:t3code) emit_agent_gone "$(fm_backend_agent_state "$TASK_BACKEND" "$BACKEND_TARGET")" ;;
+  esac
   case "${BUSY_VERDICT%% *}" in
     busy) emit working pane "harness busy (${BUSY_VERDICT#* })" ;;
     idle) ;;
