@@ -998,6 +998,28 @@ test_marks_producer_converges_and_notifies_once() {
   pass "rex: the marks producer plans from status, writes once, repairs without re-notifying, clears on resolve, and honors off"
 }
 
+# A resolved line closes the keyed decision it names; landing after a ship's or
+# scout's own terminal line, it does not displace that line.
+test_marks_plan_keeps_a_terminal_line_past_a_resolved_line() {
+  mark_case marks-resolved
+  printf 'on\n' >"$MARK_DIR/home/config/rex-status-marks"
+  printf '%s\n' "window=$MARK_T" "backend=rex" "kind=ship" >"$MARK_DIR/home/state/t1.meta"
+  printf '%s\n' 'done [at=1700000300]: PR https://github.com/o/r/pull/9' \
+    'resolved [at=1700000400] [key=color]: went with blue' >"$MARK_DIR/home/state/t1.status"
+  assert_equals $'t1\tdone\t\tPR ready: PR https://github.com/o/r/pull/9' "$(marks_run plan t1)" \
+    "a resolved line after done keeps the done mark"
+  printf '%s\n' 'failed [at=1700000300]: build broke' \
+    'resolved [at=1700000400] [key=access]: access granted' >"$MARK_DIR/home/state/t1.status"
+  assert_equals $'t1\terror\t\tFailed: build broke' "$(marks_run plan t1)" \
+    "a resolved line after failed keeps the error mark"
+  printf '%s\n' 'done [at=1700000300]: PR https://github.com/o/r/pull/9' \
+    'needs-decision [at=1700000400] [key=rename]: rename the flag too?' \
+    'resolved [at=1700000500] [key=rename]: yes' >"$MARK_DIR/home/state/t1.status"
+  assert_equals $'t1\tclear\t\t' "$(marks_run plan t1)" \
+    "a decision opened after done and then resolved keeps today's clear mark"
+  pass "rex: a resolved line after a ship's done or failed keeps that terminal mark"
+}
+
 test_marks_clear_removes_records_and_caches() {
   mark_case marks-clear
   printf 'on\n' >"$MARK_DIR/home/config/rex-status-marks"
@@ -1062,5 +1084,6 @@ test_mark_read_reports_only_firstmate_records
 test_firstmate_records_never_count_as_worker_state
 test_marks_are_off_by_default
 test_marks_producer_converges_and_notifies_once
+test_marks_plan_keeps_a_terminal_line_past_a_resolved_line
 test_marks_clear_removes_records_and_caches
 test_nm_run_progress_reads_captured_status

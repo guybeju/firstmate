@@ -3644,6 +3644,42 @@ test_herdr_stale_busy_record_over_shell_pane_is_not_working() {
   pass "a stale busy record over a herdr shell-only pane does not read working"
 }
 
+# An idle record over a shell-only pane says the agent's last turn ended, and a
+# finished worker's own terminal line still answers for it unchanged.
+test_idle_record_over_shell_pane_keeps_accepted_done() {
+  reset_fakes
+  local d; d=$(new_case idle-shell-done)
+  write_shell_only_pane_case "$d" feat-idle-done 'done [at=1795800000]: PR https://github.com/o/r/pull/14'
+  arm_idle_record "$d/state" feat-idle-done
+  local out; out=$(run_crew_state "$d" feat-idle-done)
+  assert_contains "$out" "state: done" "an idle pane with an accepted done keeps reading done"
+  assert_contains "$out" "source: status-log" "the done comes from the worker's own report"
+  assert_contains "$out" "PR https://github.com/o/r/pull/14" "the done detail keeps the reported PR"
+  assert_not_contains "$out" "agent gone" "a terminal line over an idle pane keeps today's detail"
+  pass "an idle record over a shell-only pane keeps the accepted done"
+}
+
+# An idle record outlives an agent that exited after its last turn: the pane is
+# still there, but its foreground is a bare shell, so a non-terminal line no
+# longer describes a live worker.
+test_idle_record_over_shell_pane_is_not_working() {
+  reset_fakes
+  local d; d=$(new_case idle-shell)
+  write_shell_only_pane_case "$d" feat-idle-shell 'working [at=1795800000]: implementing the widget'
+  arm_idle_record "$d/state" feat-idle-shell
+  local out; out=$(run_crew_state "$d" feat-idle-shell)
+  assert_contains "$out" "state: unknown" "an idle record over a shell-only pane is not a live state"
+  assert_contains "$out" "source: none" "a non-terminal line over an agent-free pane is not read from the status log"
+  assert_contains "$out" "backend target gone: fm:fm-feat-idle-shell (agent gone, pane shell remains)" \
+    "the idle record reads what a dead endpoint reads"
+  # The control: the same record with the agent still in the foreground reads the log.
+  FM_FAKE_TMUX_PANE_COMMAND=claude
+  out=$(run_crew_state "$d" feat-idle-shell)
+  assert_contains "$out" "state: working" "the same record with a live agent still reads the status log"
+  assert_contains "$out" "source: status-log" "the live reading comes from the worker's own line"
+  pass "an idle record over a shell-only pane does not read working"
+}
+
 test_no_timeout_uses_perl_bound() {
   reset_fakes
   local d toolbin out start elapsed calls_file calls
@@ -7119,6 +7155,8 @@ test_stale_busy_record_over_shell_pane_is_not_working
 test_stale_busy_record_over_shell_pane_reads_accepted_done
 test_missing_busy_record_over_shell_pane_reads_failed
 test_herdr_stale_busy_record_over_shell_pane_is_not_working
+test_idle_record_over_shell_pane_keeps_accepted_done
+test_idle_record_over_shell_pane_is_not_working
 test_no_timeout_uses_perl_bound
 test_scout_skips_run_lookup
 test_torn_down_worktree
