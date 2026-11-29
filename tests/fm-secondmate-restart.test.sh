@@ -25,6 +25,10 @@
 #   7. A T3 mate, whose thread keeps its conversation so no replacement can be
 #      launched into it, is routed by both passes to the re-read message on its
 #      thread and never asked to persist for a restart that cannot come.
+#   8. The restart owns the mate's liveness while it replaces it: the watcher's
+#      tick skips that mate instead of closing the endpoint and racing the
+#      launch, and an auto-relaunch already under way is waited for (bounded)
+#      and reported rather than followed by a second launch.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -122,7 +126,28 @@ case "${1:-}" in
     done
     printf 'fakepane\n'; exit 0 ;;
   capture-pane) printf '╭────╮\n│    │\n╰────╯\n'; exit 0 ;;
-  list-windows) [ -f "$D/windows" ] && cat "$D/windows"; exit 0 ;;
+  list-windows)
+    # When armed, the watcher's liveness episode strikes the first time the
+    # endpoint is read while a spawn holds the mate's spawn lock - the window
+    # in which a restart's own replacement launch is reading the endpoint.
+    if [ -x "$D/on-spawn-lock" ] && [ ! -e "$D/watcher-ran" ] \
+      && { [ -e "$D/spawn-lock" ] || [ -L "$D/spawn-lock" ]; } \
+      && { [ -e "$(cat "$D/spawn-lock")" ] || [ -L "$(cat "$D/spawn-lock")" ]; }; then
+      : > "$D/watcher-ran"
+      "$D/on-spawn-lock"
+    fi
+    [ -f "$D/windows" ] && cat "$D/windows"; exit 0 ;;
+  kill-window)
+    target=
+    [ "${2:-}" != -t ] || target=${3:-}
+    printf '%s\n' "$target" >> "$D/killed"
+    name=${target##*:}
+    name=${name#=}
+    if [ -f "$D/windows" ]; then
+      grep -Fvx -- "$name" "$D/windows" > "$D/windows.next" || true
+      /bin/mv -f "$D/windows.next" "$D/windows"
+    fi
+    exit 0 ;;
 esac
 exit 0
 SH
@@ -849,6 +874,145 @@ SH
   pass "T14 a result published during reaping is honored"
 }
 
+# arm_watcher_strike <case-dir> <id>: model the watcher's liveness tick running
+# while the restart's replacement launch holds the mate's spawn lock. The tick is
+# the real one over the shared library: take the per-mate liveness lock or skip
+# the mate, probe, and act on a dead verdict by closing the endpoint and
+# spawning through the guarded respawn path.
+arm_watcher_strike() {
+  local dir=$1 id=$2
+  printf '%s' "$dir/home/state/.spawn-$id.lock" > "$dir/fake/spawn-lock"
+  cat > "$dir/fake/on-spawn-lock" <<SH
+#!/usr/bin/env bash
+set -u
+export STATE='$dir/home/state' FM_HOME='$dir/home' FM_ROOT='$ROOT' FM_BACKEND=tmux
+# shellcheck source=/dev/null
+. "\$FM_ROOT/bin/fm-secondmate-liveness-lib.sh"
+if ! fm_secondmate_liveness_lock '$id'; then
+  printf 'skipped: liveness lock held\n' > '$dir/fake/watcher-outcome'
+  exit 0
+fi
+fm_secondmate_liveness_probe "\$STATE/$id.meta" '$id' poll
+outcome="probe=\$FM_SM_LIVE_STATUS state=\$FM_SM_LIVE_STATE"
+if [ "\$FM_SM_LIVE_STATUS" = relaunchable ]; then
+  rc=0
+  fm_secondmate_liveness_relaunch "\$STATE/$id.meta" '$id' 5 || rc=\$?
+  outcome="\$outcome relaunch rc=\$rc: \$FM_SM_LIVE_OUT"
+fi
+fm_secondmate_liveness_unlock '$id'
+printf '%s\n' "\$outcome" > '$dir/fake/watcher-outcome'
+SH
+  chmod +x "$dir/fake/on-spawn-lock"
+}
+
+# arm_auto_relaunch_in_flight <case-dir> <id> <hold-seconds>: when the persist
+# request rings, an auto-relaunch episode is already holding the mate's liveness
+# lock; it ledgers a successful relaunch and releases after <hold-seconds>.
+arm_auto_relaunch_in_flight() {
+  local dir=$1 id=$2 hold=$3
+  cat > "$dir/fake/on-doorbell" <<SH
+#!/usr/bin/env bash
+set -u
+[ ! -e '$dir/fake/holder-started' ] || exit 0
+: > '$dir/fake/holder-started'
+(
+  export STATE='$dir/home/state' FM_HOME='$dir/home' FM_ROOT='$ROOT'
+  # shellcheck source=/dev/null
+  . "\$FM_ROOT/bin/fm-secondmate-liveness-lib.sh"
+  fm_secondmate_liveness_lock '$id' || { : > '$dir/fake/holder-done'; exit 1; }
+  : > '$dir/fake/holder-locked'
+  /bin/sleep '$hold'
+  fm_secondmate_liveness_ledger_add '$id' attempt
+  fm_secondmate_liveness_ledger_add '$id' relaunched
+  fm_secondmate_liveness_unlock '$id'
+  : > '$dir/fake/holder-done'
+) < /dev/null > /dev/null 2>&1 &
+i=0
+while [ ! -e '$dir/fake/holder-locked' ] && [ ! -e '$dir/fake/holder-done' ] && [ "\$i" -lt 500 ]; do
+  /bin/sleep 0.01
+  i=\$((i + 1))
+done
+SH
+  chmod +x "$dir/fake/on-doorbell"
+}
+
+wait_for_holder() {  # <case-dir>
+  local i=0
+  while [ ! -e "$1/fake/holder-done" ] && [ "$i" -lt 1000 ]; do
+    /bin/sleep 0.01
+    i=$((i + 1))
+  done
+  [ -e "$1/fake/holder-done" ] || fail "the modelled auto-relaunch never finished"
+}
+
+# --- T14b: the watcher cannot act on a mate the restart is replacing ---------
+# The 2026-11-28/29 collision: the restart stopped the old agent, the watcher's
+# tick read the now agent-free endpoint as dead, closed it, and its respawn hit
+# the spawn guard the restart's launch held, while that launch found its endpoint
+# gone and failed. The restart must own the mate's liveness for the whole
+# replacement, so the tick skips it and exactly one launch happens.
+test_watcher_tick_skips_a_mate_mid_restart() {
+  local dir out rc
+  dir=$(new_case watcher-strike)
+  add_local_mate "$dir" sm1
+  arm_answer "$dir" sm1
+  arm_watcher_strike "$dir" sm1
+
+  out=$(run_restart "$dir" sm1); rc=$?
+
+  assert_present "$dir/fake/watcher-ran" \
+    "the modelled watcher tick never ran during the replacement launch"$'\n'"$out"
+  expect_code 0 "$rc" "a watcher tick during the replacement must not break the restart"$'\n'"$out"$'\n'"watcher: $(cat "$dir/fake/watcher-outcome" 2>/dev/null)"
+  assert_contains "$out" "restarted: sm1 (claude)" "the restart was not reported as a clean reload"
+  assert_contains "$out" "summary: 1 of 1 restarted, 0 nudged, 0 unreached" "the summary must count the reload"
+  assert_contains "$(cat "$dir/fake/watcher-outcome")" "skipped: liveness lock held" \
+    "the watcher tick acted on a mate the restart was replacing"
+  assert_absent "$dir/fake/killed" "the watcher closed the endpoint the restart was launching into"
+  assert_absent "$dir/home/state/.secondmate-relaunch-sm1" "the watcher attempted a second launch"
+  [ "$(grep -cE 'encode launch-brief|Firstmate operational input waiting: read' "$dir/fake/literal")" -eq 1 ] \
+    || fail "the mate was not launched exactly once"$'\n'"$(cat "$dir/fake/literal")"
+  assert_absent "$dir/home/state/.secondmate-liveness-sm1.lock" "the restart did not hand liveness back"
+  pass "T14b the watcher tick skips a mate while the restart replaces it"
+}
+
+# --- T14c: an auto-relaunch already under way is waited for, not collided with
+test_restart_waits_for_an_auto_relaunch_in_flight() {
+  local dir out rc
+  dir=$(new_case auto-relaunch-in-flight)
+  add_local_mate "$dir" sm1
+  arm_answer "$dir" sm1
+  arm_auto_relaunch_in_flight "$dir" sm1 2
+
+  out=$(run_restart "$dir" sm1); rc=$?
+  wait_for_holder "$dir"
+
+  expect_code 0 "$rc" "a mate the auto-relaunch replaced is restarted"$'\n'"$out"
+  assert_contains "$out" "restarted: sm1 (claude) by the auto-relaunch that was already running" \
+    "the report must say the auto-relaunch performed the replacement"
+  assert_contains "$out" "summary: 1 of 1 restarted, 0 nudged, 0 unreached" "the summary must count the reload"
+  assert_no_regex '^/exit$' "$dir/fake/literal" "the freshly relaunched mate was replaced a second time"
+  assert_absent "$dir/home/state/sm1.control-relaunch" "a second replacement transaction was opened"
+  pass "T14c a restart waits for an auto-relaunch in flight and does not launch twice"
+}
+
+# --- T14d: an auto-relaunch that outlasts the bound is reported, not raced ---
+test_restart_bounds_its_wait_for_an_auto_relaunch() {
+  local dir out rc
+  dir=$(new_case auto-relaunch-wedged)
+  add_local_mate "$dir" sm1
+  arm_answer "$dir" sm1
+  arm_auto_relaunch_in_flight "$dir" sm1 4
+
+  out=$(FM_SECONDMATE_RESTART_LIVENESS_WAIT=1 run_restart "$dir" sm1); rc=$?
+  wait_for_holder "$dir"
+
+  expect_code 3 "$rc" "an unfinished auto-relaunch must not be reported as a reload"$'\n'"$out"
+  assert_contains "$out" "unreached: sm1: its auto-relaunch was still running after 1s" \
+    "the report must name the auto-relaunch that kept the restart out"
+  assert_no_regex '^/exit$' "$dir/fake/literal" "the restart stopped a mate the auto-relaunch was handling"
+  pass "T14d a restart does not race an auto-relaunch that outlasts its wait"
+}
+
 # --- T15: an already-current mate still restarts, end to end -----------------
 # The SSHHIP regression, driven through BOTH real commands rather than either
 # one's own idea of the other. The mate's home needs no fast-forward at all, so
@@ -1008,6 +1172,9 @@ test_post_stop_failure_is_reported_unreached
 test_relaunches_do_not_block_persist_polling
 test_unpublished_worker_result_is_accounted_for
 test_result_published_while_reaping_is_honored
+test_watcher_tick_skips_a_mate_mid_restart
+test_restart_waits_for_an_auto_relaunch_in_flight
+test_restart_bounds_its_wait_for_an_auto_relaunch
 test_already_current_mate_restarts_end_to_end
 test_already_current_unprovable_mate_stays_on_the_nudge_path
 test_t3_mate_stays_on_the_nudge_path
