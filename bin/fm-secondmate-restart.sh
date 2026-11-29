@@ -55,6 +55,15 @@
 # restart transaction, its checkpoint, its journal, and its rollback; a refusal
 # before the agent is stopped leaves the mate running exactly as it was.
 #
+# The restart holds the mate's liveness lock (bin/fm-secondmate-liveness-lib.sh)
+# from before the old agent is stopped until the attempt is over, for both
+# placements. Without it the watcher's tick or the session-start sweep reads the
+# stopped agent's endpoint as dead, closes it, and respawns beside the
+# replacement launch. An auto-relaunch already holding that lock is waited out
+# up to FM_SECONDMATE_RESTART_LIVENESS_WAIT; when it relaunched the mate during
+# that wait, the new agent already runs the current surface, so it is reported as
+# restarted by that auto-relaunch and not replaced a second time.
+#
 # Restart candidacy itself belongs to bin/fm-update.sh, which knows which homes
 # the update pass actually left on the target commit; this command re-checks
 # capability on its own argv rather than trusting a caller's list.
@@ -62,6 +71,8 @@
 # Environment knobs:
 #   FM_SECONDMATE_PERSIST_WAIT  seconds to wait for one mate's persist answer (900)
 #   FM_SECONDMATE_PERSIST_POLL  seconds between checks of that answer (5)
+#   FM_SECONDMATE_RESTART_LIVENESS_WAIT  seconds to wait for an auto-relaunch
+#                               already under way on that mate (600)
 #
 # Exit status: 0 every named mate restarted; 3 at least one was nudged or left
 # unreached and every mate was still accounted for; 1 the input itself is
@@ -72,7 +83,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 
 usage() {
-  sed -n '2,65{s/^# \{0,1\}//;p;}' "$0"
+  sed -n '2,79{s/^# \{0,1\}//;p;}' "$0"
 }
 
 case "${1:-}" in
@@ -94,11 +105,15 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-secondmate-nudge-lib.sh"
 # shellcheck source=bin/fm-pending-reply-lib.sh
 . "$SCRIPT_DIR/fm-pending-reply-lib.sh"
+# shellcheck source=bin/fm-secondmate-liveness-lib.sh
+. "$SCRIPT_DIR/fm-secondmate-liveness-lib.sh"
 
 PERSIST_WAIT=${FM_SECONDMATE_PERSIST_WAIT:-900}
 PERSIST_POLL=${FM_SECONDMATE_PERSIST_POLL:-5}
+LIVENESS_WAIT=${FM_SECONDMATE_RESTART_LIVENESS_WAIT:-600}
 case "$PERSIST_WAIT" in ''|*[!0-9]*) echo "error: FM_SECONDMATE_PERSIST_WAIT must be a non-negative integer: $PERSIST_WAIT" >&2; exit 2 ;; esac
 case "$PERSIST_POLL" in ''|*[!0-9]*|0) echo "error: FM_SECONDMATE_PERSIST_POLL must be a positive integer: $PERSIST_POLL" >&2; exit 2 ;; esac
+case "$LIVENESS_WAIT" in ''|*[!0-9]*|0) echo "error: FM_SECONDMATE_RESTART_LIVENESS_WAIT must be a positive integer: $LIVENESS_WAIT" >&2; exit 2 ;; esac
 
 IDS=()
 for arg in "$@"; do
@@ -162,7 +177,7 @@ report_unreached() {  # <id> <reason>
   printf 'unreached: %s: %s\n' "$1" "$2"
 }
 
-restart_mate() {  # <array-index>
+replace_mate() {  # <array-index>
   local i=$1 id restart_out restart_rc restart_reason ran_on
   id=${IDS[$i]}
   if [ "${PLACEMENT[i]}" = remote ]; then
@@ -189,6 +204,38 @@ restart_mate() {  # <array-index>
   restart_reason=$(first_reported_line "$restart_out")
   [ -n "$restart_reason" ] || restart_reason="the restart failed without a reported reason"
   report_unreached "$id" "the restart outcome is unknown: $restart_reason"
+}
+
+# Own the mate's liveness for the whole replacement (header: the liveness lock).
+restart_mate() {  # <array-index>
+  local i=$1 id wait_start lock_rc=0 ran_on
+  id=${IDS[$i]}
+  wait_start=$(date +%s)
+  if ! fm_secondmate_liveness_lock "$id"; then
+    fm_secondmate_liveness_lock_wait "$id" "$LIVENESS_WAIT" || lock_rc=$?
+    if [ "$lock_rc" -eq 124 ]; then
+      report_unreached "$id" "its auto-relaunch was still running after ${LIVENESS_WAIT}s, so this pass did not restart it"
+      return
+    fi
+    if [ "$lock_rc" -ne 0 ]; then
+      report_unreached "$id" "its liveness lock could not be taken, so this pass did not restart it"
+      return
+    fi
+    if fm_secondmate_liveness_relaunched_since "$id" "$wait_start"; then
+      ran_on=$(fm_meta_get "$STATE/$id.meta" harness 2>/dev/null || true)
+      [ -n "$ran_on" ] || ran_on=${HARNESS[i]}
+      if [ "${PLACEMENT[i]}" = remote ]; then
+        printf 'restarted: %s on %s (%s) by the auto-relaunch that was already running\n' \
+          "$id" "${HOST[i]}" "$ran_on"
+      else
+        printf 'restarted: %s (%s) by the auto-relaunch that was already running\n' "$id" "$ran_on"
+      fi
+      fm_secondmate_liveness_unlock "$id"
+      return
+    fi
+  fi
+  replace_mate "$i"
+  fm_secondmate_liveness_unlock "$id"
 }
 
 launch_restart() {  # <array-index>
