@@ -214,14 +214,19 @@
 #      backend's pane busy state (a capture-read backend's pane is read once
 #      per call), then the resolved status declaration
 #      when its verb maps to a recognized run-state. Decision-only events such as
-#      `resolved` never become current state or detail. A busy or unknown
-#      busy verdict, or an idle verdict whose status declaration maps to a live
+#      `resolved` never become current state or detail. A ship's or scout's
+#      resolved line that answers the newest report it wrote, a needs-decision
+#      or blocked, reads working with a fixed detail naming that report: the
+#      worker was told how to go on, and the declared wait that report
+#      interrupted stays retracted. A busy or unknown
+#      busy verdict, or an idle verdict whose status declaration reads as a live
 #      state (working, parked, blocked, or paused), over a readable tmux, herdr,
 #      rex, or t3code pane whose recovery-grade classifier answers dead or
 #      missing reads as rule 5's dead endpoint: the busy record outlived an
 #      agent that exited without posting its closing event, or the agent exited
-#      after its last turn. An idle verdict over a terminal or decision-only
-#      line is not probed, and neither is the untouched launch seed (busy
+#      after its last turn. An idle verdict over a terminal line, or a
+#      decision-only line that reads no state, is not probed, and neither is
+#      the untouched launch seed (busy
 #      fm-spawn), whose agent may not have started or registered yet.
 #   5. Missing meta or torn-down worktree: report unknown · none. If no run is
 #      attributed to this crew, a dead endpoint also reports unknown · none rather
@@ -1654,6 +1659,31 @@ if ! pane_readable "$BACKEND_TARGET"; then
   esac
 fi
 
+# The status-log reading of the no-run fallback, decided once for the agent-gone
+# probe and the fallback below: map_log_state's state with the line's note. A
+# resolved line answers a decision and states nothing itself, so when it is the
+# current line and the newest line a ship or scout wrote is a needs-decision or
+# blocked report (closed, since status_current_line found nothing open), the
+# worker was told how to go on and reads as working with a fixed detail naming
+# that report. The answer's prose never becomes the detail, and the declared
+# wait the decision interrupted stays retracted, as status_declared_wait_line
+# reads it.
+LOG_STATE=$(map_log_state "$LOG_LINE")
+LOG_DETAIL=$(status_line_note "$LOG_LINE")
+if [ "$LOG_VERB" = "${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}" ]; then
+  case "$KIND" in
+    ship|scout)
+      ANSWERED_VERB=$(status_line_verb "$(last_crew_status_line "$LOG")")
+      case "$ANSWERED_VERB" in
+        needs-decision|blocked)
+          LOG_STATE=working
+          LOG_DETAIL="its $ANSWERED_VERB report was answered; resuming"
+          ;;
+      esac
+      ;;
+  esac
+fi
+
 # Secondmates idle on their own watcher (idle pane = healthy), so the busy
 # state is not meaningful for them; read their state from the status log only.
 # Only an exact busy verdict reports working here, and only an exact idle
@@ -1667,8 +1697,9 @@ fi
 # recovery-grade classifier is asked whether the readable pane still holds an
 # agent. Only its death-class verdict changes the reading, to what a dead
 # endpoint reads above; alive and every uncertain verdict keep today's reading.
-# An idle verdict over a terminal or decision-only line is not probed: that line
-# already answers for a finished worker, or reads unknown, either way.
+# An idle verdict over a terminal line, or a decision-only line that reads no
+# state, is not probed: that line already answers for a finished worker, or
+# reads unknown, either way.
 # Nor is the untouched launch seed (busy fm-spawn): until the new agent starts
 # and its backend registers it, the pane holds no agent yet, which is a launch,
 # not an agent that went away.
@@ -1678,7 +1709,7 @@ if [ "$KIND" != secondmate ]; then
   case "$BUSY_VERDICT" in
     "busy fm-spawn") PROBE_AGENT=0 ;;
     idle\ *)
-      case "$(map_log_state "$LOG_LINE")" in
+      case "$LOG_STATE" in
         working|parked|blocked|paused) ;;
         *) PROBE_AGENT=0 ;;
       esac
@@ -1696,23 +1727,23 @@ if [ "$KIND" != secondmate ]; then
   esac
 fi
 
-# Fall back to the resolved status declaration, but ONLY when its verb maps to a real
-# run-state. A decision-closing event - resolved: (fm-classify-lib.sh's
+# Fall back to the resolved status declaration, but ONLY when its reading above is a
+# real run-state. A decision-closing event - resolved: (fm-classify-lib.sh's
 # FM_CLASSIFY_RESOLVE_VERB), and any future decision-only sibling - is NOT a state:
 # it exists solely to CLOSE a keyed decision in the durable fold, so a trailing
 # resolved: must never become the current state or leak its resolution prose as the
 # detail. Skipping it lets a just-resolved idle crew (typically a secondmate, which
 # has no busy check above) fall through to the idle default instead of rendering
-# `unknown` with the resolution note as `doing`. map_log_state is the single owner of
+# `unknown` with the resolution note as `doing`; a ship's or scout's answered report
+# reads working through LOG_STATE above. map_log_state is the single owner of
 # the verb->state mapping (including the configurable paused verb), so reusing its
 # `unknown` verdict as the "not a state" test needs no second verb list here.
 if [ -n "$LOG_VERB" ]; then
   if [ "$LOG_VERB" = "done" ]; then
     emit_ship_status_done
   fi
-  LOG_STATE=$(map_log_state "$LOG_LINE")
   if [ "$LOG_STATE" != unknown ]; then
-    emit "$LOG_STATE" status-log "$(status_line_note "$LOG_LINE")"
+    emit "$LOG_STATE" status-log "$LOG_DETAIL"
   fi
 fi
 
