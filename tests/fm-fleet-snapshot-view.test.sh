@@ -377,6 +377,42 @@ EOF
   pass "main_inventory discloses orphan/unstructured and clears when inventory is consistent"
 }
 
+# A current-state read that hits FM_SNAPSHOT_CREW_STATE_TIMEOUT prints nothing,
+# so its unknown must name the timeout rather than read like a real unknown.
+test_timed_out_current_state_names_the_timeout() {
+  local home fakebin slowbin out
+  home=$(make_home timed-out-read)
+  mkdir -p "$home/projects/slow-worktree"
+  fm_write_meta "$home/state/slow-scout.meta" \
+    "window=firstmate:fm-slow-scout" \
+    "worktree=$home/projects/slow-worktree" \
+    "project=alpha" \
+    "harness=claude" \
+    "kind=scout"
+  printf 'paused [at=1795800000]: waiting on review, until 2026-11-30T00:00Z\n' > "$home/state/slow-scout.status"
+  fakebin=$(make_fakebin "$home")
+  slowbin="$home/slowbin"
+  mkdir -p "$slowbin"
+  cat > "$slowbin/tmux" <<SH
+#!/usr/bin/env bash
+[ "\${1:-}" = capture-pane ] && sleep 5
+exec "$fakebin/tmux" "\$@"
+SH
+  chmod +x "$slowbin/tmux"
+  out=$(PATH="$slowbin:$fakebin:$PATH" FM_HOME="$home" FM_SNAPSHOT_CREW_STATE_TIMEOUT=1 "$SNAPSHOT" --json)
+  printf '%s' "$out" | jq -e '
+    .tasks[] | select(.id == "slow-scout") | .current_state
+    | .state == "unknown" and .source == "none" and .raw == ""
+      and .detail == "current-state read timed out after 1s"
+  ' >/dev/null || fail "a timed-out current-state read must name the timeout: $out"
+  out=$(PATH="$fakebin:$PATH" FM_HOME="$home" "$SNAPSHOT" --json)
+  printf '%s' "$out" | jq -e '
+    .tasks[] | select(.id == "slow-scout") | .current_state
+    | .raw != "" and (.detail | contains("timed out") | not)
+  ' >/dev/null || fail "a read that finishes in time must not be reported as timed out: $out"
+  pass "a timed-out current-state read names the timeout"
+}
+
 test_normalized_roles_and_plural_blocker_readiness() {
   local home fakebin out
   home=$(make_home normalized-records)
@@ -1248,6 +1284,7 @@ fm_test_run \
   test_undated_captain_hold_phrasing_and_aging \
   test_hold_buckets_are_total_and_text_blind \
   test_main_inventory_orphan_and_unstructured_disclosure \
+  test_timed_out_current_state_names_the_timeout \
   test_normalized_roles_and_plural_blocker_readiness \
   test_archived_done_blockers_resolve \
   test_event_hints_follow_reconciled_current_state \
