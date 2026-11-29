@@ -198,6 +198,9 @@ bin/myshape.sh status
 這兩種卡和 first mate 的提議關閉排在待決事項後面，全部同時顯示在「等你決定」，看板不藏也不排隊；要少看幾張，用卡的排列與 hashtag 篩選（lifecycle 第 4 節）。有議題的「沒人接」卡上的〔請 first mate 處理〕送 first mate 一則訊息。
 每個期限都在首頁「更多」分頁的「期限設定」調；期限設定與每張卡開始計時的時間存在 `data/myshape/lifecycle.json`，服務重啟不歸零。
 看板只把卡放到使用者面前，從不自己派工、回答或關閉待決事項、自動封存議題（lifecycle 的不變式 I）。
+一個 task 的 PR 就緒或合併之後 15 分鐘，看板還沒有收到 first mate 為它寫的 `ready` 或 `landed` 摘要（PR 就緒、合併時寫給看板的一到三句說明）時，看板送 first mate 一則筆記（`summary.missing`），每個缺少的摘要只送一次，服務重啟之後也一樣（[contracts](myshape/spec/contracts.markdown) 第 7.1 節「缺摘要」）。
+議題頁那一列同時寫成「PR 就緒（還沒有摘要）」或「已合併（還沒有摘要）」，摘要來了標記就拿掉。
+看板第一次用這一版啟動時把開始找的那一刻寫進 `data/myshape/summary-gaps.json`，比那一刻早的 PR 就緒與合併不通知也不標。
 
 服務第一次成功啟動之後，主 first mate 每次開 session 都會檢查它：沒在跑就啟動，並在啟動摘要 fleet state 那一段的最後印一行 `看板服務：在跑`、`看板服務：原本沒在跑，已啟動`、`看板服務：原本沒有回應，已重新啟動`、`看板服務：已接上 firstmate，換上新的看板` 或 `看板服務：無法啟動：<原因>`（[`bin/fm-topic-session-start.sh`](bin/fm-topic-session-start.sh)）。
 少了 `config/myshape-aggregator.json` 時它先寫好（同 `bin/fm-board.sh bind`），在跑的看板就換掉，印的是 `看板服務：已接上 firstmate，換上新的看板`。
@@ -301,6 +304,7 @@ bin/fm-board.sh install-rules
   退回 hashtag 設定沒有 `aggregator_must_mark_new`（aggregator 開新的 hashtag 要明說）之前的版本時，舊版下一次存 `hashtags.json` 會丟掉這個設定，也不要求 `--new`；回到新版時它是預設的「要」，關掉過的要在頁面上再關一次。
   舊版不認得 `--new` 與 `--new-hashtag`，用了是用法錯。
   退回看板替卡計時之前的程式時，舊版不讀 `data/myshape/lifecycle.json`；檔案留著，回到新版時照檔裡的接著算（[lifecycle](myshape/spec/lifecycle.markdown) 第 6 節）。
+  退回看板送缺摘要的筆記之前的程式時，舊版不讀 `data/myshape/summary-gaps.json`；檔案留著，回到新版時看板照檔裡那一刻找缺的摘要，不重新開始算。
   退回看板有排程之前的程式時，舊版不讀 `data/myshape/schedules.json`，有排程的議題在那裡只是「待辦」裡的一般議題，所以什麼都不會丟；檔案留著，回到新版時排程又會出現。
   退回看板有排程的時鐘之前的程式時，時鐘跟著停了，看板不再自己送排程的通知；寫入歷史裡記成 `expired`（過期沒送）的那幾筆，舊版不認得，頁面上顯示原文 `expired`，也不會接著送。
   回到這一版時，時鐘從上一次檢查到的那一刻往後看，每個排程只看最近的那一場：時段整個過去了的照 `missed` 設定處理，預設是每個排程送一則 `schedule.missed`（[contracts](myshape/spec/contracts.markdown) 第 3.9 節）。
