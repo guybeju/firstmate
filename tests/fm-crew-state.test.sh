@@ -3706,6 +3706,31 @@ test_herdr_declared_wait_reads_the_pane_once() {
   pass "a herdr worker on a declared wait costs one pane read"
 }
 
+# Between fm-spawn arming the busy seed and Herdr registering the new agent,
+# `agent get` answers agent_not_found, and for most of that window the pane
+# holds only a shell. That launch is not an agent that went away: it keeps the
+# launch reading, whichever process the pane shows.
+test_herdr_launch_before_agent_registers_reads_working() {
+  command -v jq >/dev/null 2>&1 || { pass "herdr launch window test skipped without jq"; return; }
+  reset_fakes
+  local d out shape; d=$(new_case herdr-launch-window)
+  make_repo_on_branch "$d/wt" fm/feat-herdr-launch
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/feat-herdr-launch.meta" "window=default:w1:p2" "worktree=$d/wt" "kind=ship" \
+    "backend=herdr" "harness=claude"
+  "$ROOT/bin/fm-busy-event.sh" arm "$d/state" feat-herdr-launch >/dev/null
+  FM_FAKE_HERDR_HUSK=1
+  for shape in shell agent; do
+    FM_FAKE_HERDR_PROCESS=$shape
+    out=$(run_crew_state "$d" feat-herdr-launch)
+    assert_contains "$out" "state: working · source: pane · harness busy (fm-spawn)" \
+      "a launch the agent has not yet registered in keeps its launch reading ($shape in the pane)"
+    assert_not_contains "$out" "backend target gone" \
+      "an unregistered launch is not an agent that went away ($shape in the pane)"
+  done
+  pass "a herdr launch before its agent registers reads working, not gone"
+}
+
 test_no_timeout_uses_perl_bound() {
   reset_fakes
   local d toolbin out start elapsed calls_file calls
@@ -7184,6 +7209,7 @@ test_herdr_stale_busy_record_over_shell_pane_is_not_working
 test_idle_record_over_shell_pane_keeps_accepted_done
 test_idle_record_over_shell_pane_is_not_working
 test_herdr_declared_wait_reads_the_pane_once
+test_herdr_launch_before_agent_registers_reads_working
 test_no_timeout_uses_perl_bound
 test_scout_skips_run_lookup
 test_torn_down_worktree
