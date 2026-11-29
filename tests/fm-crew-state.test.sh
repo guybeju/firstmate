@@ -287,6 +287,7 @@ case "${1:-}" in
   pane)
     case "${2:-}" in
       read)
+        [ -z "${FM_FAKE_HERDR_READ_LOG:-}" ] || printf 'read %s\n' "${3:-}" >> "$FM_FAKE_HERDR_READ_LOG"
         [ "${FM_FAKE_HERDR_MISSING:-0}" = 1 ] && exit 1
         [ "${FM_FAKE_HERDR_READ_FAIL:-0}" = 1 ] && exit 1
         if [ "${FM_FAKE_HERDR_BUSY:-0}" = 1 ]; then printf 'work in progress\nesc to interrupt\n'
@@ -382,6 +383,7 @@ reset_fakes() {
   FM_FAKE_HERDR_BUSY=0
   FM_FAKE_HERDR_MISSING=0
   FM_FAKE_HERDR_READ_FAIL=0
+  FM_FAKE_HERDR_READ_LOG=
   FM_FAKE_HERDR_HUSK=0
   FM_FAKE_HERDR_AGENT_STATUS=""
   FM_FAKE_HERDR_PROCESS=agent
@@ -415,7 +417,7 @@ reset_fakes() {
   FM_FAKE_STATUS_APPEND_LINE=""
   export FM_FAKE_AXI_STATUS FM_FAKE_AXI_STATUS_RUN FM_FAKE_RUNS_LIST FM_FAKE_BUSY FM_FAKE_BUSY_TEXT FM_FAKE_TMUX_MISSING FM_FAKE_TMUX_WINDOW_GONE FM_FAKE_TMUX_UNREADABLE
   export FM_FAKE_TMUX_PANE_COMMAND
-  export FM_FAKE_HERDR_BUSY FM_FAKE_HERDR_MISSING FM_FAKE_HERDR_READ_FAIL FM_FAKE_HERDR_HUSK FM_FAKE_HERDR_AGENT_STATUS FM_FAKE_HERDR_PROCESS FM_FAKE_HERDR_SHELL_PID FM_FAKE_CI_LOGS
+  export FM_FAKE_HERDR_BUSY FM_FAKE_HERDR_MISSING FM_FAKE_HERDR_READ_FAIL FM_FAKE_HERDR_READ_LOG FM_FAKE_HERDR_HUSK FM_FAKE_HERDR_AGENT_STATUS FM_FAKE_HERDR_PROCESS FM_FAKE_HERDR_SHELL_PID FM_FAKE_CI_LOGS
   export FM_FAKE_DAEMON_DOWN FM_FAKE_DAEMON_TIMEOUT FM_FAKE_DAEMON_PROBE_LOG FM_FAKE_AXI_HOME
   export FM_FAKE_DAEMON_OUTPUT
   export FM_FAKE_AXI_HOME_ERROR FM_FAKE_AXI_STATUS_RUN_ERROR FM_FAKE_AXI_STATUS_ERROR
@@ -3678,6 +3680,55 @@ test_idle_record_over_shell_pane_is_not_working() {
   assert_contains "$out" "state: working" "the same record with a live agent still reads the status log"
   assert_contains "$out" "source: status-log" "the live reading comes from the worker's own line"
   pass "an idle record over a shell-only pane does not read working"
+}
+
+# Herdr can stall a single `pane read` for about 5s on an idle pane, and the
+# fleet snapshot bounds each current-state read at 10s, so two reads of the same
+# pane in one call can push a worker on a declared wait past the bound. A
+# no-run herdr read therefore reads the pane once.
+test_herdr_declared_wait_reads_the_pane_once() {
+  command -v jq >/dev/null 2>&1 || { pass "herdr single pane read test skipped without jq"; return; }
+  reset_fakes
+  local d; d=$(new_case herdr-declared-wait-one-read)
+  make_repo_on_branch "$d/wt" fm/feat-herdr-wait
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/feat-herdr-wait.meta" "window=default:w1:p2" "worktree=$d/wt" "kind=scout" \
+    "backend=herdr" "harness=claude"
+  printf 'paused [at=1795800000]: waiting for the security read, until 2026-11-30T00:00Z\n' \
+    > "$d/state/feat-herdr-wait.status"
+  arm_idle_record "$d/state" feat-herdr-wait
+  FM_FAKE_HERDR_AGENT_STATUS=idle
+  FM_FAKE_HERDR_READ_LOG="$d/herdr-reads"
+  : > "$FM_FAKE_HERDR_READ_LOG"
+  local out; out=$(run_crew_state "$d" feat-herdr-wait)
+  assert_contains "$out" "state: paused · source: status-log" "a herdr worker on a declared wait reads paused"
+  assert_equals 1 "$(grep -c '^read ' "$FM_FAKE_HERDR_READ_LOG")" "one current-state read reads the herdr pane once"
+  pass "a herdr worker on a declared wait costs one pane read"
+}
+
+# Between fm-spawn arming the busy seed and Herdr registering the new agent,
+# `agent get` answers agent_not_found, and for most of that window the pane
+# holds only a shell. That launch is not an agent that went away: it keeps the
+# launch reading, whichever process the pane shows.
+test_herdr_launch_before_agent_registers_reads_working() {
+  command -v jq >/dev/null 2>&1 || { pass "herdr launch window test skipped without jq"; return; }
+  reset_fakes
+  local d out shape; d=$(new_case herdr-launch-window)
+  make_repo_on_branch "$d/wt" fm/feat-herdr-launch
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/feat-herdr-launch.meta" "window=default:w1:p2" "worktree=$d/wt" "kind=ship" \
+    "backend=herdr" "harness=claude"
+  "$ROOT/bin/fm-busy-event.sh" arm "$d/state" feat-herdr-launch >/dev/null
+  FM_FAKE_HERDR_HUSK=1
+  for shape in shell agent; do
+    FM_FAKE_HERDR_PROCESS=$shape
+    out=$(run_crew_state "$d" feat-herdr-launch)
+    assert_contains "$out" "state: working · source: pane · harness busy (fm-spawn)" \
+      "a launch the agent has not yet registered in keeps its launch reading ($shape in the pane)"
+    assert_not_contains "$out" "backend target gone" \
+      "an unregistered launch is not an agent that went away ($shape in the pane)"
+  done
+  pass "a herdr launch before its agent registers reads working, not gone"
 }
 
 test_no_timeout_uses_perl_bound() {
@@ -7157,6 +7208,8 @@ test_missing_busy_record_over_shell_pane_reads_failed
 test_herdr_stale_busy_record_over_shell_pane_is_not_working
 test_idle_record_over_shell_pane_keeps_accepted_done
 test_idle_record_over_shell_pane_is_not_working
+test_herdr_declared_wait_reads_the_pane_once
+test_herdr_launch_before_agent_registers_reads_working
 test_no_timeout_uses_perl_bound
 test_scout_skips_run_lookup
 test_torn_down_worktree
