@@ -1036,13 +1036,20 @@ status_open_decisions() {  # <status-file> [<kind>]
   printf '%s' "$open"
 }
 
-# Resolve the log's current declaration at one boundary for crew-state consumers.
+# Resolve the log's current declaration at one boundary for its consumers
+# (bin/fm-crew-state.sh, bin/fm-rex-marks.sh, bin/fm-herdr-groups.sh).
 # Any decision the fold still holds open wins over unrelated events, and the
 # fold's most recently opened record supplies it; a standing declared wait, then
 # the latest recognized event, stands when nothing is open.
+# A resolved line closes the keyed decision it names and declares nothing about
+# the worker, so when that latest event is a resolved line and the newest line a
+# ship or scout itself wrote (last_crew_status_line) is its terminal done or
+# failed, that terminal line is the current declaration. Any other newest worker
+# line, such as a decision opened after the terminal line and then resolved,
+# keeps the resolved line.
 # Actual run/pane evidence is still reconciled by fm-crew-state.sh.
 status_current_line() {  # <status-file> <kind>
-  local open key verb note current=''
+  local open key verb note current='' crew
   open=$(status_open_decisions "$1" "$2")
   while IFS=$'\t' read -r key verb note; do
     case "$verb" in ?*) current="$verb [key=$key]: $note" ;; esac
@@ -1050,7 +1057,16 @@ status_current_line() {  # <status-file> <kind>
 $open
 EOF
   [ -n "$current" ] || current=$(status_declared_wait_line "$1")
-  [ -n "$current" ] || current=$(last_status_line "$1")
+  [ -n "$current" ] && { printf '%s\n' "$current"; return 0; }
+  current=$(last_status_line "$1")
+  if [ "$(status_line_verb "$current")" = "${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}" ]; then
+    case "$(_fm_status_kind "$1" "$2")" in
+      ship|scout)
+        crew=$(last_crew_status_line "$1")
+        case "$(status_line_verb "$crew")" in done|failed) current=$crew ;; esac
+        ;;
+    esac
+  fi
   printf '%s\n' "$current"
 }
 

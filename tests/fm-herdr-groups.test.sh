@@ -152,6 +152,26 @@ test_on_groups_by_project_and_sorts_by_status_rank() {
   pass "on: one group per project, status order needs-captain, problem, running, done"
 }
 
+# A resolved line closes the keyed decision it names; landing after a ship's or
+# scout's own terminal line, it does not displace that line.
+test_resolved_after_a_terminal_line_keeps_it() {
+  local out
+  new_home resolved-after-terminal
+  printf 'on\n' > "$HOME_DIR/config/herdr-project-groups"
+  add_task web-done ship /p/storefront w2 \
+    "$(printf 'needs-decision [key=color]: pick a color\ndone: shipped\nresolved [key=color]: went with blue')"
+  add_task web-fail scout /p/storefront w3 \
+    "$(printf 'failed: broke\nresolved [key=access]: access granted')"
+  add_task web-reopened ship /p/storefront w4 \
+    "$(printf 'done: shipped\nneeds-decision [key=rename]: rename the flag too?\nresolved [key=rename]: yes')"
+  out=$(groups plan 2>&1) || fail "plan failed: $out"
+  assert_contains "$out" $'web-done\tstorefront\tdone\t' "a resolved line after done keeps the task done"
+  assert_contains "$out" $'web-fail\tstorefront\tproblem\t' "a resolved line after failed keeps the task a problem"
+  assert_contains "$out" $'web-reopened\tstorefront\trunning\t' \
+    "a decision opened after done and then resolved keeps today's reading"
+  pass "a resolved line after a ship's or scout's done or failed keeps that terminal status"
+}
+
 test_rules_order_groups_and_prefer_task_over_repo_over_catch_all() {
   local out
   new_home rules
@@ -390,6 +410,7 @@ test_watcher_poll_tags_tasks() {
 test_absent_or_off_setting_does_nothing
 test_on_with_zero_tasks_plan_is_empty
 test_on_groups_by_project_and_sorts_by_status_rank
+test_resolved_after_a_terminal_line_keeps_it
 test_rules_order_groups_and_prefer_task_over_repo_over_catch_all
 test_all_invalid_rules_leave_empty_rule_group_and_still_plan
 test_sync_reports_only_differences_and_sets_the_view

@@ -190,9 +190,9 @@
 #   3. Reconcile the status log through fm-classify-lib.sh's status_current_line:
 #      open decisions survive unrelated events and continuation prose cannot
 #      hide a declaration. Ship/scout terminal declarations supersede stale log
-#      decisions, and a resolved line after the ship's or scout's own newest
-#      line, a terminal done or failed, leaves that line as the current
-#      declaration. If it says needs-decision/blocked but
+#      decisions, and a resolved line after a ship's or scout's terminal done or
+#      failed leaves that line current (status_current_line owns the rule).
+#      If it says needs-decision/blocked but
 #      the run-step shows the run moved on, the log is deterministically stale and
 #      is flagged superseded. A genuinely parked run plus a needs-decision log
 #      agree, and are reported as parked. A `blocked:` line that reports a
@@ -214,10 +214,13 @@
 #      backend's pane busy state, then the resolved status declaration
 #      when its verb maps to a recognized run-state. Decision-only events such as
 #      `resolved` never become current state or detail. A busy or unknown
-#      busy verdict over a readable tmux, herdr, rex, or t3code pane whose
-#      recovery-grade classifier answers dead or missing reads as rule 5's dead
-#      endpoint: the busy record outlived an agent that exited without posting
-#      its closing event.
+#      busy verdict, or an idle verdict whose status declaration maps to a live
+#      state (working, parked, blocked, or paused), over a readable tmux, herdr,
+#      rex, or t3code pane whose recovery-grade classifier answers dead or
+#      missing reads as rule 5's dead endpoint: the busy record outlived an
+#      agent that exited without posting its closing event, or the agent exited
+#      after its last turn. An idle verdict over a terminal or decision-only
+#      line is not probed.
 #   5. Missing meta or torn-down worktree: report unknown · none. If no run is
 #      attributed to this crew, a dead endpoint also reports unknown · none rather
 #      than trusting a stale status log, unless the log's current declaration is
@@ -384,24 +387,6 @@ map_log_state() {  # <line>
 
 LOG_LINE=$(status_current_line "$LOG" "$KIND")
 LOG_VERB=$(status_line_verb "$LOG_LINE")
-# A resolved line closes the keyed decision it names and declares nothing about
-# the worker, so when the newest line the ship or scout itself wrote is its
-# terminal done or failed, a resolved line after it leaves that terminal line
-# as the current declaration. Any other newest worker line keeps the reading
-# status_current_line gives.
-if [ "$LOG_VERB" = "${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}" ]; then
-  case "$KIND" in
-    ship|scout)
-      CREW_LINE=$(last_crew_status_line "$LOG")
-      case "$(status_line_verb "$CREW_LINE")" in
-        done|failed)
-          LOG_LINE=$CREW_LINE
-          LOG_VERB=$(status_line_verb "$LOG_LINE")
-          ;;
-      esac
-      ;;
-  esac
-fi
 
 # --- remote secondmate: the true source is the remote endpoint ---------------
 # A remote mate's recorded worktree and backend target live on its own host, so
@@ -1664,17 +1649,29 @@ fi
 # verdict permits the status-log fallback below. Missing, malformed, stale, or
 # unverified semantic state remains unknown.
 # A busy record outlives an agent that exited before posting its closing event,
-# and a missing or stale one says nothing about the agent either, so before a
-# busy or unknown reading the classifier-backed backends' recovery-grade
-# classifier is asked whether the readable pane still holds an agent. Only its
-# death-class verdict changes the reading, to what a dead endpoint reads above;
-# alive and every uncertain verdict keep the busy-state reading.
+# a missing or stale one says nothing about the agent either, and an idle one
+# says only that the agent's last turn ended. So before a busy or unknown
+# reading, and before an idle verdict's status-log fallback would report a live
+# state (working, parked, blocked, or paused), the classifier-backed backends'
+# recovery-grade classifier is asked whether the readable pane still holds an
+# agent. Only its death-class verdict changes the reading, to what a dead
+# endpoint reads above; alive and every uncertain verdict keep today's reading.
+# An idle verdict over a terminal or decision-only line is not probed: that line
+# already answers for a finished worker, or reads unknown, either way.
 if [ "$KIND" != secondmate ]; then
   BUSY_VERDICT=$(crew_busy_verdict "$BACKEND_TARGET")
-  case "${BUSY_VERDICT%% *}:$TASK_BACKEND" in
-    idle:*) ;;
-    *:tmux|*:herdr|*:rex|*:t3code) emit_agent_gone "$(fm_backend_agent_state "$TASK_BACKEND" "$BACKEND_TARGET")" ;;
-  esac
+  PROBE_AGENT=1
+  if [ "${BUSY_VERDICT%% *}" = idle ]; then
+    case "$(map_log_state "$LOG_LINE")" in
+      working|parked|blocked|paused) ;;
+      *) PROBE_AGENT=0 ;;
+    esac
+  fi
+  if [ "$PROBE_AGENT" = 1 ]; then
+    case "$TASK_BACKEND" in
+      tmux|herdr|rex|t3code) emit_agent_gone "$(fm_backend_agent_state "$TASK_BACKEND" "$BACKEND_TARGET")" ;;
+    esac
+  fi
   case "${BUSY_VERDICT%% *}" in
     busy) emit working pane "harness busy (${BUSY_VERDICT#* })" ;;
     idle) ;;
