@@ -211,7 +211,8 @@
 #      to reattach, not by escalating.
 #   4. No current run for this crew (pre-validation, uninitialized repository,
 #      proven historical head, or kind=scout): fall back to the recorded
-#      backend's pane busy state, then the resolved status declaration
+#      backend's pane busy state (a capture-read backend's pane is read once
+#      per call), then the resolved status declaration
 #      when its verb maps to a recognized run-state. Decision-only events such as
 #      `resolved` never become current state or detail. A busy or unknown
 #      busy verdict, or an idle verdict whose status declaration maps to a live
@@ -434,13 +435,18 @@ fi
 # (fm_backend_of_meta defaults absent backend= to tmux, the P1 contract): a
 # herdr task is read through fm_backend_capture while tmux uses the shared
 # endpoint-existence predicate.
+# A capture-read backend keeps the tail it read in PANE_TAIL40 for
+# crew_busy_verdict, so one call reads the pane once: Herdr can stall a single
+# read for about 5s, and bin/fm-fleet-snapshot.sh bounds each call at 10s.
 TASK_BACKEND=$(fm_backend_of_meta "$META")
 BACKEND_TARGET=$(fm_backend_target_of_meta "$META")
 EXPECTED_LABEL="fm-$ID"
+PANE_TAIL40=''
 pane_readable() {  # <target>
   case "$TASK_BACKEND" in
     tmux) fm_backend_target_exists tmux "$1" ;;
-    *) fm_backend_capture "$TASK_BACKEND" "$1" 1 "$EXPECTED_LABEL" >/dev/null 2>&1 ;;
+    *) PANE_TAIL40=$(fm_backend_capture "$TASK_BACKEND" "$1" 40 "$EXPECTED_LABEL" 2>/dev/null) \
+      || { PANE_TAIL40=''; return 1; } ;;
   esac
 }
 # crew_busy_verdict: the crew's semantic busy state from the one contract
@@ -458,9 +464,13 @@ pane_readable() {  # <target>
 # A t3code crew's native busy AND idle are both accepted: the T3 server
 # reports its own session status and there is no shell in front of the agent
 # to misread.
+# Only tmux captures here; every other backend reuses the tail pane_readable
+# already read, which is empty when that read failed.
 crew_busy_verdict() {  # <target>
-  local tail40
-  tail40=$(fm_backend_capture "$TASK_BACKEND" "$1" 40 "$EXPECTED_LABEL" 2>/dev/null) || tail40=''
+  local tail40=$PANE_TAIL40
+  if [ "$TASK_BACKEND" = tmux ]; then
+    tail40=$(fm_backend_capture tmux "$1" 40 "$EXPECTED_LABEL" 2>/dev/null) || tail40=''
+  fi
   fm_busy_classify "$TASK_BACKEND" "$1" "$HARNESS" "$ID" "$STATE" "$tail40"
 }
 
