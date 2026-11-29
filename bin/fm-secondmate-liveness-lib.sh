@@ -47,6 +47,9 @@
 # Concurrency: fm_secondmate_liveness_lock serializes probe+kill+relaunch per
 # task across the bootstrap sweep and the watcher tick, so a concurrent
 # relaunch can never be observed mid-flight as a dead endpoint and killed.
+# bin/fm-secondmate-restart.sh holds the same lock across its whole
+# replacement of a live mate, so its stopped-but-not-yet-replaced endpoint is
+# skipped rather than read as dead and replaced a second time.
 # A separate per-home lock serializes relaunches of different mates, since each
 # fresh spawn owns the same task-set lock. The watcher uses its spawn timeout
 # as the lock-wait bound; an untimed sweep defaults to 600 seconds.
@@ -87,6 +90,14 @@ fm_secondmate_liveness_unlock() {  # <id>
   fm_lock_release "$STATE/.secondmate-liveness-$1.lock" 2>/dev/null || true
 }
 
+# Bounded wait for the same per-task lock, for a caller that must act on the
+# mate itself and so waits out an episode in flight instead of skipping it.
+# Returns fm_lock_acquire_wait_bounded's status: 124 when the bound expired.
+fm_secondmate_liveness_lock_wait() {  # <id> <seconds>
+  fm_sm_live_require_locks || return 1
+  fm_lock_acquire_wait_bounded "$STATE/.secondmate-liveness-$1.lock" "$2"
+}
+
 fm_sm_live_first_line() {
   printf '%s\n' "$1" | sed -n '1s/[[:space:]]\{1,\}/ /g;1p'
 }
@@ -114,6 +125,16 @@ fm_secondmate_liveness_recent_attempts() {  # <id> <window-secs>
   cutoff=$((now - window))
   awk -F '\t' -v cutoff="$cutoff" \
     '$2 == "rearmed" { n = 0; next } $1 ~ /^[0-9]+$/ && $1 >= cutoff && $2 == "attempt" { n++ } END { print n + 0 }' \
+    "$ledger" 2>/dev/null
+}
+
+# Succeeds when the ledger records a `relaunched` outcome stamped at or after
+# <epoch>; an absent or unreadable ledger records none.
+fm_secondmate_liveness_relaunched_since() {  # <id> <epoch>
+  local ledger="$STATE/.secondmate-relaunch-$1"
+  [ -f "$ledger" ] || return 1
+  awk -F '\t' -v since="$2" \
+    '$1 ~ /^[0-9]+$/ && $1 >= since && $2 == "relaunched" { found = 1 } END { exit !found }' \
     "$ledger" 2>/dev/null
 }
 
