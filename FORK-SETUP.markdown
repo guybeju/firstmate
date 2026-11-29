@@ -195,6 +195,7 @@ bin/myshape.sh status
 除了頁面上的動作，看板也照自己的排程時鐘送排程的通知（`schedule.upcoming`、`schedule.due`、`schedule.missed`），不用人按：服務在跑時每 30 秒檢查一次，服務啟動時也檢查一次（[contracts](myshape/spec/contracts.markdown) 第 3.9 節）。
 所以服務停過之後再啟動時，還在時段裡的場次照常開、通知寫明晚了多久，時段整個過去了的照排程設定的 `missed` 處理，預設是每個排程送一則 `schedule.missed`。
 看板也替每張卡計時（[lifecycle](myshape/spec/lifecycle.markdown)）：一張卡過了提醒期限還沒有人接手，看板送 first mate 一則提醒（`stall.nudge`）；過了交給使用者的期限，看板把它放到使用者面前，成為「沒人處理的議題」或「沒人接」卡。
+一張卡提醒過某個狀態、離開它不到 2 小時又回到同一個狀態時，算同一段卡住，看板不再送一次提醒（lifecycle 第 1 節）。
 這兩種卡和 first mate 的提議關閉排在待決事項後面，全部同時顯示在「等你決定」，看板不藏也不排隊；要少看幾張，用卡的排列與 hashtag 篩選（lifecycle 第 4 節）。有議題的「沒人接」卡上的〔請 first mate 處理〕送 first mate 一則訊息。
 每個期限都在首頁「更多」分頁的「期限設定」調；期限設定與每張卡開始計時的時間存在 `data/myshape/lifecycle.json`，服務重啟不歸零。
 看板只把卡放到使用者面前，從不自己派工、回答或關閉待決事項、自動封存議題（lifecycle 的不變式 I）。
@@ -232,8 +233,8 @@ bin/fm-board.sh install-rules
 規則是 first mate 的，所以安裝的指令與範本（`fm-board/rules/`）都在 first mate 這一側。
 它們在 guybeju/myshape 的 `adapters/firstmate/fm-board/rules/` 寫，跟著釘住的副本進來。
 
-**確認**：輸出有 `captain.md：新增（v16）` 與 `captain-shared.md：新增（v5）`（已經裝過的是 `已更新` 或 `已是最新`）。
-之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v16）；captain-shared.md 和範本相同（v5）`。
+**確認**：輸出有 `captain.md：新增（v17）` 與 `captain-shared.md：新增（v5）`（已經裝過的是 `已更新` 或 `已是最新`）。
+之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v17）；captain-shared.md 和範本相同（v5）`。
 裝完重開主 first mate 的 session：規則在下一次 session 開始或下一次壓縮之後才生效（`install-rules` 自己也會印這一句）。
 重開的 session 的啟動摘要裡會有第 5 步說的那一行；服務一直開著時是 `看板服務：在跑`。
 
@@ -304,6 +305,7 @@ bin/fm-board.sh install-rules
   退回 hashtag 設定沒有 `aggregator_must_mark_new`（aggregator 開新的 hashtag 要明說）之前的版本時，舊版下一次存 `hashtags.json` 會丟掉這個設定，也不要求 `--new`；回到新版時它是預設的「要」，關掉過的要在頁面上再關一次。
   舊版不認得 `--new` 與 `--new-hashtag`，用了是用法錯。
   退回看板替卡計時之前的程式時，舊版不讀 `data/myshape/lifecycle.json`；檔案留著，回到新版時照檔裡的接著算（[lifecycle](myshape/spec/lifecycle.markdown) 第 6 節）。
+  退回卡回到提醒過的狀態不再提醒之前的程式時，舊版不讀 `data/myshape/lifecycle.json` 裡每張卡的 `left`，下一次存這個檔時把它丟掉；回到新版時，退版之前提醒過的卡在 2 小時內回到那個狀態，可能再提醒一次。
   退回看板送缺摘要的筆記之前的程式時，舊版不讀 `data/myshape/summary-gaps.json`；檔案留著，回到新版時看板照檔裡那一刻找缺的摘要，不重新開始算。
   退回看板有排程之前的程式時，舊版不讀 `data/myshape/schedules.json`，有排程的議題在那裡只是「待辦」裡的一般議題，所以什麼都不會丟；檔案留著，回到新版時排程又會出現。
   退回看板有排程的時鐘之前的程式時，時鐘跟著停了，看板不再自己送排程的通知；寫入歷史裡記成 `expired`（過期沒送）的那幾筆，舊版不認得，頁面上顯示原文 `expired`，也不會接著送。
