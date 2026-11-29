@@ -438,7 +438,7 @@ fi
 # endpoint-existence predicate.
 # A capture-read backend keeps the tail it read in PANE_TAIL40 for
 # crew_busy_verdict, so one call reads the pane once: Herdr can stall a single
-# read for about 5s, and bin/fm-fleet-snapshot.sh bounds each call at 10s.
+# read for about 5s, and bin/fm-fleet-snapshot.sh bounds each call.
 TASK_BACKEND=$(fm_backend_of_meta "$META")
 BACKEND_TARGET=$(fm_backend_target_of_meta "$META")
 EXPECTED_LABEL="fm-$ID"
@@ -1670,8 +1670,8 @@ fi
 # An idle verdict over a terminal or decision-only line is not probed: that line
 # already answers for a finished worker, or reads unknown, either way.
 # Nor is the untouched launch seed (busy fm-spawn): until the new agent starts
-# and Herdr registers it, the pane holds no agent yet, which is a launch, not an
-# agent that went away.
+# and its backend registers it, the pane holds no agent yet, which is a launch,
+# not an agent that went away.
 if [ "$KIND" != secondmate ]; then
   BUSY_VERDICT=$(crew_busy_verdict "$BACKEND_TARGET")
   PROBE_AGENT=1
