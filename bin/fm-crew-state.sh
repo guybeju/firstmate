@@ -221,7 +221,8 @@
 #      missing reads as rule 5's dead endpoint: the busy record outlived an
 #      agent that exited without posting its closing event, or the agent exited
 #      after its last turn. An idle verdict over a terminal or decision-only
-#      line is not probed.
+#      line is not probed, and neither is the untouched launch seed (busy
+#      fm-spawn), whose agent may not have started or registered yet.
 #   5. Missing meta or torn-down worktree: report unknown · none. If no run is
 #      attributed to this crew, a dead endpoint also reports unknown · none rather
 #      than trusting a stale status log, unless the log's current declaration is
@@ -1668,15 +1669,21 @@ fi
 # endpoint reads above; alive and every uncertain verdict keep today's reading.
 # An idle verdict over a terminal or decision-only line is not probed: that line
 # already answers for a finished worker, or reads unknown, either way.
+# Nor is the untouched launch seed (busy fm-spawn): until the new agent starts
+# and Herdr registers it, the pane holds no agent yet, which is a launch, not an
+# agent that went away.
 if [ "$KIND" != secondmate ]; then
   BUSY_VERDICT=$(crew_busy_verdict "$BACKEND_TARGET")
   PROBE_AGENT=1
-  if [ "${BUSY_VERDICT%% *}" = idle ]; then
-    case "$(map_log_state "$LOG_LINE")" in
-      working|parked|blocked|paused) ;;
-      *) PROBE_AGENT=0 ;;
-    esac
-  fi
+  case "$BUSY_VERDICT" in
+    "busy fm-spawn") PROBE_AGENT=0 ;;
+    idle\ *)
+      case "$(map_log_state "$LOG_LINE")" in
+        working|parked|blocked|paused) ;;
+        *) PROBE_AGENT=0 ;;
+      esac
+      ;;
+  esac
   if [ "$PROBE_AGENT" = 1 ]; then
     case "$TASK_BACKEND" in
       tmux|herdr|rex|t3code) emit_agent_gone "$(fm_backend_agent_state "$TASK_BACKEND" "$BACKEND_TARGET")" ;;
