@@ -3682,6 +3682,69 @@ test_idle_record_over_shell_pane_is_not_working() {
   pass "an idle record over a shell-only pane does not read working"
 }
 
+# A worker's own decision stays its current declaration while it is open, over
+# the declared wait it followed, and a resolved line for another key leaves it
+# open.
+test_open_decision_after_pause_reads_its_verb() {
+  reset_fakes
+  local d; d=$(new_case open-decision-after-pause)
+  write_finished_direct_pr_case "$d" feat-open-ask \
+    'paused [at=1795978809]: PR https://github.com/o/r/pull/55 opened; waiting on its checks, until 2026-11-29T20:00Z' \
+    "harness=claude"
+  printf '%s\n' 'blocked [key=check-adapter] [at=1795979274]: the adapter check failed; may I push one fix commit?' \
+    >> "$d/state/feat-open-ask.status"
+  arm_idle_record "$d/state" feat-open-ask
+  FM_FAKE_TMUX_PANE_COMMAND=claude
+  local out; out=$(run_crew_state "$d" feat-open-ask)
+  assert_contains "$out" "state: blocked" "an open blocker after a pause stays blocked"
+  assert_contains "$out" "source: status-log" "the open blocker comes from the worker's own line"
+  assert_contains "$out" "may I push one fix commit?" "the open blocker keeps its own detail"
+  printf '%s\n' 'resolved [key=other] [at=1795979325]: answered: unrelated question' \
+    >> "$d/state/feat-open-ask.status"
+  out=$(run_crew_state "$d" feat-open-ask)
+  assert_contains "$out" "state: blocked" "a resolved line for another key leaves the blocker open"
+  assert_not_contains "$out" "unrelated question" "the other key's answer is not the detail"
+  pass "an open decision after a pause reads its own verb"
+}
+
+# A resolved line that answers the worker's own newest decision says the worker
+# was told how to go on, so an idle worker whose agent is still in its pane
+# reads as resuming its work, not as having no current state. The answer's
+# prose is not the detail, and the declared wait the decision interrupted is not
+# revived. The same pane with no agent left reads as a dead endpoint.
+test_answered_decision_with_live_idle_worker_reads_working() {
+  reset_fakes
+  local d; d=$(new_case answered-decision-live-idle)
+  write_finished_direct_pr_case "$d" feat-answered \
+    'paused [at=1795978809]: PR https://github.com/o/r/pull/55 opened; waiting on its checks, until 2026-11-29T20:00Z' \
+    "harness=claude"
+  printf '%s\n' 'blocked [key=check-adapter] [at=1795979274]: the adapter check failed; may I push one fix commit?' \
+    'resolved [key=check-adapter] [at=1795979325]: answered: Go ahead and push the fix commit' \
+    >> "$d/state/feat-answered.status"
+  arm_idle_record "$d/state" feat-answered
+  FM_FAKE_TMUX_PANE_COMMAND=claude
+  local out; out=$(run_crew_state "$d" feat-answered)
+  assert_contains "$out" "state: working" "an answered blocker with a live idle worker reads working"
+  assert_contains "$out" "source: status-log" "the reading comes from the status log"
+  assert_contains "$out" "blocked report was answered" "the detail names the answered report"
+  assert_not_contains "$out" "Go ahead" "the answer's prose is not the detail"
+  assert_not_contains "$out" "waiting on its checks" "the interrupted wait is not revived"
+  printf '%s\n' 'working [at=1795980000]: pushing the fix commit' \
+    'needs-decision [key=rename] [at=1795980100]: rename the flag too?' \
+    'resolved [key=rename] [at=1795980200]: answered: yes, rename it' \
+    > "$d/state/feat-answered.status"
+  out=$(run_crew_state "$d" feat-answered)
+  assert_contains "$out" "state: working" "an answered question with a live idle worker reads working"
+  assert_contains "$out" "needs-decision report was answered" "the detail names the answered question"
+  assert_not_contains "$out" "yes, rename it" "the answer's prose is not the detail"
+  FM_FAKE_TMUX_PANE_COMMAND=zsh
+  out=$(run_crew_state "$d" feat-answered)
+  assert_contains "$out" "state: unknown" "an answered decision over a shell-only pane is not a live state"
+  assert_contains "$out" "backend target gone: fm:fm-feat-answered (agent gone, pane shell remains)" \
+    "an answered decision over a shell-only pane reads what a dead endpoint reads"
+  pass "an answered decision with a live idle worker reads working"
+}
+
 # Herdr can stall a single `pane read` for about 5s on an idle pane, and the
 # fleet snapshot bounds each current-state read at 10s, so two reads of the same
 # pane in one call can push a worker on a declared wait past the bound. A
@@ -7208,6 +7271,8 @@ test_missing_busy_record_over_shell_pane_reads_failed
 test_herdr_stale_busy_record_over_shell_pane_is_not_working
 test_idle_record_over_shell_pane_keeps_accepted_done
 test_idle_record_over_shell_pane_is_not_working
+test_open_decision_after_pause_reads_its_verb
+test_answered_decision_with_live_idle_worker_reads_working
 test_herdr_declared_wait_reads_the_pane_once
 test_herdr_launch_before_agent_registers_reads_working
 test_no_timeout_uses_perl_bound
