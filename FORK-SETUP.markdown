@@ -178,7 +178,7 @@ bin/myshape.sh open
 在這台機器的瀏覽器打開那個網址，停留一分鐘以上。
 服務在最近 2 分鐘內有人要過看板狀態時照各個 home 的間隔輪詢（[stage-3-data](myshape/spec/stage-3-data.markdown)「輪詢」），頁面在前景時每 5 秒要一次（contracts 第 10 節）。
 沒有人看時改成慢慢讀：每個 home 上一次讀完後 900 秒、遠端的 3600 秒，讓卡的期限照常判斷。
-頁面首頁側欄的最上面是「用量」面板：這台機器 Claude 帳號的用量與重置時間（[狀態數字](myshape/spec/status-metrics.markdown)）。
+首頁「佇列」分頁的最上面（窄的畫面上在「更多」）是「用量」面板：這台機器 Claude 帳號的用量與重置時間（[狀態數字](myshape/spec/status-metrics.markdown)）。
 然後：
 
 ```
@@ -308,7 +308,7 @@ bin/fm-board.sh install-rules
   退回看板替卡計時之前的程式時，舊版不讀 `data/myshape/lifecycle.json`；檔案留著，回到新版時照檔裡的接著算（[lifecycle](myshape/spec/lifecycle.markdown) 第 6 節）。
   退回卡回到提醒過的狀態不再提醒之前的程式時，舊版不讀 `data/myshape/lifecycle.json` 裡每張卡的 `left`，下一次存這個檔時把它丟掉；回到新版時，退版之前提醒過的卡在 2 小時內回到那個狀態，可能再提醒一次。
   退回看板送缺摘要的筆記之前的程式時，舊版不讀 `data/myshape/summary-gaps.json`；檔案留著，回到新版時看板照檔裡那一刻找缺的摘要，不重新開始算。
-  退回看板有排程之前的程式時，舊版不讀 `data/myshape/schedules.json`，有排程的議題在那裡只是「待辦」裡的一般議題，所以什麼都不會丟；檔案留著，回到新版時排程又會出現。
+  退回看板有排程之前的程式時，舊版不讀 `data/myshape/schedules.json`，有排程的議題在那裡只是「暫緩」佇列（舊版頁面上叫「待辦」）裡的一般議題，所以什麼都不會丟；檔案留著，回到新版時排程又會出現。
   退回看板有排程的時鐘之前的程式時，時鐘跟著停了，看板不再自己送排程的通知；寫入歷史裡記成 `expired`（過期沒送）的那幾筆，舊版不認得，頁面上顯示原文 `expired`，也不會接著送。
   回到這一版時，時鐘從上一次檢查到的那一刻往後看，每個排程只看最近的那一場：時段整個過去了的照 `missed` 設定處理，預設是每個排程送一則 `schedule.missed`（[contracts](myshape/spec/contracts.markdown) 第 3.9 節）。
 
