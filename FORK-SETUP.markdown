@@ -178,7 +178,7 @@ bin/myshape.sh open
 在這台機器的瀏覽器打開那個網址，停留一分鐘以上。
 服務在最近 2 分鐘內有人要過看板狀態時照各個 home 的間隔輪詢（[stage-3-data](myshape/spec/stage-3-data.markdown)「輪詢」），頁面在前景時每 5 秒要一次（contracts 第 10 節）。
 沒有人看時改成慢慢讀：每個 home 上一次讀完後 900 秒、遠端的 3600 秒，讓卡的期限照常判斷。
-首頁「佇列」分頁的最上面（窄的畫面上在「更多」）是「用量」面板：這台機器 Claude 帳號的用量與重置時間（[狀態數字](myshape/spec/status-metrics.markdown)）。
+首頁的頁首有一行「用量」，每一個分頁都看得到（窄的畫面上在底部分頁的正上方），按一下打開「用量」面板：這台機器 Claude 帳號的用量與重置時間（[狀態數字](myshape/spec/status-metrics.markdown)）。
 然後：
 
 ```
