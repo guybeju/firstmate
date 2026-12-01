@@ -233,8 +233,8 @@ bin/fm-board.sh install-rules
 規則是 first mate 的，所以安裝的指令與範本（`fm-board/rules/`）都在 first mate 這一側。
 它們在 guybeju/myshape 的 `adapters/firstmate/fm-board/rules/` 寫，跟著釘住的副本進來。
 
-**確認**：輸出有 `captain.md：新增（v18）` 與 `captain-shared.md：新增（v5）`（已經裝過的是 `已更新` 或 `已是最新`）。
-之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v18）；captain-shared.md 和範本相同（v5）`。
+**確認**：輸出有 `captain.md：新增（v19）` 與 `captain-shared.md：新增（v6）`（已經裝過的是 `已更新` 或 `已是最新`）。
+之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v19）；captain-shared.md 和範本相同（v6）`。
 裝完重開主 first mate 的 session：規則在下一次 session 開始或下一次壓縮之後才生效（`install-rules` 自己也會印這一句）。
 重開的 session 的啟動摘要裡會有第 5 步說的那一行；服務一直開著時是 `看板服務：在跑`。
 
@@ -336,7 +336,7 @@ second mate 本身怎麼佈建照上游：同機的見 [secondmate-provisioning 
 5. **最後才裝規則**（第 6 步）：共用的那段規則會叫每個 second mate 跑 `fm-board.sh` 與 `fm-dispatch-plan.sh`，所以要等上一步全過。
    裝完重開主 first mate 的 session；second mate 在主 home 下一次啟動檢查把共用檔傳過去之後重啟。
 6. **有遠端的 second mate 時，讓主 home 把佇列送過去**。
-   second mate 派工前跑的 `fm-dispatch-plan.sh order` 照看板的高、一般、待辦排，它的 `bin/fm-board.sh tag` 也照同一份清單檢查議題 id；同機的直接讀主 home 的議題檔，這一步不用做。
+   second mate 派工前跑的 `fm-dispatch-plan.sh order` 照看板的高、一般、暫緩排，它的 `bin/fm-board.sh tag` 也照同一份清單檢查議題 id；同機的直接讀主 home 的議題檔，這一步不用做。
    遠端的那台讀不到主 home 的檔，由主 home 的 watcher 每 5 分鐘跑一次固定的檢查，把一份佇列副本送過去（[dispatch-plan 的說明](dispatch-plan/spec/dispatch-plan.markdown)）。
    主 home 在看板上把那台的 task 拖到某個議題、或把 backlog 項目交給那台之前，也會先把副本單獨送給那一台，所以剛建的議題不用等下一輪。
    在主 home 跑：
