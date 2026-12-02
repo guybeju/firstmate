@@ -311,6 +311,7 @@ bin/fm-board.sh install-rules
   退回看板有排程之前的程式時，舊版不讀 `data/myshape/schedules.json`，有排程的議題在那裡只是「暫緩」佇列（舊版頁面上叫「待辦」）裡的一般議題，所以什麼都不會丟；檔案留著，回到新版時排程又會出現。
   退回看板有排程的時鐘之前的程式時，時鐘跟著停了，看板不再自己送排程的通知；寫入歷史裡記成 `expired`（過期沒送）的那幾筆，舊版不認得，頁面上顯示原文 `expired`，也不會接著送。
   回到這一版時，時鐘從上一次檢查到的那一刻往後看，每個排程只看最近的那一場：時段整個過去了的照 `missed` 設定處理，預設是每個排程送一則 `schedule.missed`（[contracts](myshape/spec/contracts.markdown) 第 3.9 節）。
+  退回看板有延後之前的程式時，舊版不讀 `data/myshape/snoozes.json`，延後的卡回到原來的段落、算進數字；檔案留著，回到新版時還沒到期的又會列在「已延後」。
 
 ## 8. 有 second mate 時
 
