@@ -40,7 +40,8 @@ fork 的首頁顯示的是 `main`，和上游一樣，但首頁右側 About 的�
   用真的瀏覽器走頁面的那個測試因為沒有 Firefox 而跳過，handover 也註明最後的 commit 要再跑一次。
   那台 Mac 是遠端的 second mate，不是跑看板服務的主 home。
 - **Windows、WSL**：沒有驗過。
-  上游的 README 只列 macOS 與 Linux，這個 fork 也沒有任何在 Windows 或 WSL 上跑過的紀錄。
+  上游的 README 只列 macOS 與 Linux，這個 fork 也沒有 firstmate 加看板在 Windows 或 WSL 上跑過的紀錄。
+  原生 Windows（Git Bash）上看板自己跑得起來，但它在那裡只執行 `.exe`、`.js`、`.mjs` 與 `.cjs`，拒絕啟動 first mate 這一側的 bash 腳本 `bin/fm-board.sh`（[contracts](myshape/spec/contracts.markdown) 第 7 節「Windows」），所以在 Windows 的機器上要用 WSL。
 
 從零裝起這件事本身沒有完整驗過：handover 第 3 節的結果都來自已經在用的 home。
 這一頁的第 2、3、5、6 步曾在 Linux 上一個暫時的 home 裡照本頁走過一遍，用 curl 代替瀏覽器開看板；第 4 步（開 session、補齊工具到能派工）與第 8 節沒有從零走過。
