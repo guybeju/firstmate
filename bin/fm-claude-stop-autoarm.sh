@@ -186,6 +186,8 @@ STOPFAIL_REWAKE_COOLDOWN=$((10#$STOPFAIL_REWAKE_COOLDOWN))
 STOPFAIL_LIMIT_WAITED=0
 STOPFAIL_LIMIT_WAIT=${FM_CLAUDE_STOPFAILURE_LIMIT_WAIT:-3600}
 case "$STOPFAIL_LIMIT_WAIT" in ''|*[!0-9]*) STOPFAIL_LIMIT_WAIT=3600 ;; esac
+STOPFAIL_LIMIT_RECHECK=${FM_CLAUDE_STOPFAILURE_LIMIT_RECHECK:-15}
+case "$STOPFAIL_LIMIT_RECHECK" in ''|*[!0-9]*|0*) STOPFAIL_LIMIT_RECHECK=15 ;; esac
 # The tracked StopFailure timeout in .claude/settings.json, and how long before
 # it a usage-limit wait ends so the wake is delivered in time.
 STOPFAIL_HOOK_TIMEOUT=${FM_CLAUDE_STOPFAILURE_HOOK_TIMEOUT:-28800}
@@ -348,20 +350,27 @@ MY_GEN=$FM_AUTOARM_MY_GEN
 # a generation that still owns its claim re-arms (rearm_after_refused_rewake).
 autoarm_commit() {  # <outcome> [marker-file] [interrupted-session-identity]
   local outcome=$1 marker=${2:-} marker_identity=${3:-} session_pid recovery
-  stopfailure_pace
+  stopfailure_pace "$outcome"
   if [ "$outcome" = rewake ]; then
-    fm_session_lock_owned_by_self "$STATE" || return 2
+    rewake_deliverable || return 2
     session_pid=$(sed -n '1p' "$STATE/.lock" 2>/dev/null || true)
-    fm_recovery_marker_snapshot "$STATE/.watcher-down" || return 2
-    case "$FM_RECOVERY_MARKER_TOKEN" in
-      pending:downtime:*|announced:downtime:*) recovery=${FM_RECOVERY_MARKER_TOKEN##*:} ;;
-      *) return 2 ;;
-    esac
+    recovery=${FM_RECOVERY_MARKER_TOKEN##*:}
     fm_autoarm_write_owned "$STATE" "$MY_GEN" "$outcome" "$marker" "$session_pid" "$recovery" || return
   else
     fm_autoarm_write_owned "$STATE" "$MY_GEN" "$outcome" "$marker" '' '' "$marker_identity" "$SESSION_ID" || return
   fi
   stopfailure_paced
+}
+
+# True while a rewake may commit: this session holds the lock and the recovery
+# marker, left in FM_RECOVERY_MARKER_TOKEN, still names unhandled downtime.
+rewake_deliverable() {
+  fm_session_lock_owned_by_self "$STATE" || return 1
+  fm_recovery_marker_snapshot "$STATE/.watcher-down" || return 1
+  case "$FM_RECOVERY_MARKER_TOKEN" in
+    pending:downtime:*|announced:downtime:*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # Best-effort ownership-checked record for exit-0 paths, where supersession
@@ -389,18 +398,28 @@ usage_limit_reset() {  # <now>
   printf '%s\n' "$reset"
 }
 
+# True while every gate the coming commit of <outcome> applies still holds.
+stopfailure_wait_holds() {  # <outcome>
+  [ ! -e "$STATE/.afk" ] || return 1
+  need_supervision || return 1
+  fm_autoarm_still_owner "$STATE" "$MY_GEN" || return 1
+  [ "$1" != rewake ] || rewake_deliverable
+}
+
 # Before a StopFailure-triggered commit that delivers an exit-2 continuation,
 # wait out whatever remains of the previous one's cooldown, or a usage limit
 # that resets later, and record the committed one so the next is paced in turn
 # (header "StopFailure storm bound"). A Stop firing is never paced. The wait is
 # interruptible so the signal traps still run promptly, and a firing that waited
-# goes silent when AFK appeared or the supervision need vanished meanwhile.
-stopfailure_pace() {
-  local m now end reset latest
+# goes silent when AFK appeared or the supervision need vanished meanwhile. A
+# usage-limit wait sleeps in short steps and ends as soon as a gate closes.
+stopfailure_pace() {  # <outcome>
+  local m now end reset latest step
   [ "$HOOK_EVENT_NAME" = StopFailure ] || return 0
   now=$(date +%s)
   m=$(fm_sup_stat_mtime "$STOPFAIL_REWAKE_MARKER" 2>/dev/null || true)
   end=$(( ${m:-0} + STOPFAIL_REWAKE_COOLDOWN ))
+  step=$((end - now))
   if [ "$STOPFAIL_LIMIT_WAITED" -eq 0 ] && reset=$(usage_limit_reset "$now"); then
     STOPFAIL_LIMIT_WAITED=1
     latest=$((now + 10#$STOPFAIL_LIMIT_WAIT))
@@ -409,10 +428,16 @@ stopfailure_pace() {
     # SECONDS counts from this hook's start, which is when its timeout began.
     latest=$((now + 10#$STOPFAIL_HOOK_TIMEOUT - STOPFAIL_HOOK_MARGIN - SECONDS))
     [ "$end" -le "$latest" ] || end=$latest
+    step=$STOPFAIL_LIMIT_RECHECK
   fi
   [ "$end" -gt "$now" ] || return 0
-  sleep $((end - now)) &
-  wait "$!" 2>/dev/null || true
+  while [ "$end" -gt "$now" ]; do
+    [ "$step" -le $((end - now)) ] || step=$((end - now))
+    sleep "$step" &
+    wait "$!" 2>/dev/null || true
+    stopfailure_wait_holds "$1" || break
+    now=$(date +%s)
+  done
   if [ -e "$STATE/.afk" ]; then
     autoarm_record afk
   elif ! need_supervision; then
@@ -451,7 +476,7 @@ stopfailure_paced() {
 # 1 on any other refusal or uncertainty.
 autoarm_commit_attended_alarm() {
   local session_id budget_session budget_count rc=1 i=0
-  stopfailure_pace
+  stopfailure_pace failed-suppressed
   fm_lock_try_acquire "$OWNER_LOCK" || return 1
   while ! fm_lock_try_acquire "$BUDGET_LOCK"; do
     if [ "$i" -ge 20 ]; then
