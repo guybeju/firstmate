@@ -125,6 +125,18 @@
 #     delayed, never dropped, because after an error end it is the only thing
 #     that guarantees another hook firing; a newer generation that supersedes
 #     the waiting claim owns continuity instead.
+#     A turn refused at the usage limit (payload error "rate_limit") waits for
+#     the limit's reset instead, even with no earlier continuation recorded,
+#     because every turn woken before it is refused too. The reset time is
+#     quotaLimits.resetsAt of the newest refusal record in the last 512 KiB of
+#     the payload's transcript_path; without a usable future one the cooldown
+#     above applies alone. One wait lasts at most
+#     FM_CLAUDE_STOPFAILURE_LIMIT_WAIT seconds (default 3600) and ends 120s
+#     before the hook timeout (FM_CLAUDE_STOPFAILURE_HOOK_TIMEOUT, default
+#     28800, the tracked registration). Every FM_CLAUDE_STOPFAILURE_LIMIT_RECHECK
+#     seconds (default 15) it rechecks AFK, the need, the claim, and for a rewake
+#     the session lock and recovery marker, and a change ends it. The handling
+#     successor watches meanwhile; what it queues is delivered with this wake.
 #
 # The epoch ledger state/.claude-autoarm-epoch records the latest claim
 # generation and outcome, and binds rewake outcomes to the session-lock pid and
