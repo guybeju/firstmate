@@ -184,6 +184,13 @@ STOPFAIL_REWAKE_COOLDOWN=$((10#$STOPFAIL_REWAKE_COOLDOWN))
 # One usage-limit wait per firing: the reset time stays in the transcript after
 # main is served again, so a re-armed close must not wait on it twice.
 STOPFAIL_LIMIT_WAITED=0
+STOPFAIL_LIMIT_WAIT=${FM_CLAUDE_STOPFAILURE_LIMIT_WAIT:-3600}
+case "$STOPFAIL_LIMIT_WAIT" in ''|*[!0-9]*) STOPFAIL_LIMIT_WAIT=3600 ;; esac
+# The tracked StopFailure timeout in .claude/settings.json, and how long before
+# it a usage-limit wait ends so the wake is delivered in time.
+STOPFAIL_HOOK_TIMEOUT=${FM_CLAUDE_STOPFAILURE_HOOK_TIMEOUT:-28800}
+case "$STOPFAIL_HOOK_TIMEOUT" in ''|*[!0-9]*) STOPFAIL_HOOK_TIMEOUT=28800 ;; esac
+STOPFAIL_HOOK_MARGIN=120
 # How much of the transcript's end is searched for the refusal record. Other
 # records can follow it, one of them about 70 KB.
 STOPFAIL_TRANSCRIPT_TAIL=524288
@@ -389,14 +396,19 @@ usage_limit_reset() {  # <now>
 # interruptible so the signal traps still run promptly, and a firing that waited
 # goes silent when AFK appeared or the supervision need vanished meanwhile.
 stopfailure_pace() {
-  local m now end reset
+  local m now end reset latest
   [ "$HOOK_EVENT_NAME" = StopFailure ] || return 0
   now=$(date +%s)
   m=$(fm_sup_stat_mtime "$STOPFAIL_REWAKE_MARKER" 2>/dev/null || true)
   end=$(( ${m:-0} + STOPFAIL_REWAKE_COOLDOWN ))
   if [ "$STOPFAIL_LIMIT_WAITED" -eq 0 ] && reset=$(usage_limit_reset "$now"); then
     STOPFAIL_LIMIT_WAITED=1
+    latest=$((now + 10#$STOPFAIL_LIMIT_WAIT))
+    [ "$reset" -le "$latest" ] || reset=$latest
     [ "$end" -ge "$reset" ] || end=$reset
+    # SECONDS counts from this hook's start, which is when its timeout began.
+    latest=$((now + 10#$STOPFAIL_HOOK_TIMEOUT - STOPFAIL_HOOK_MARGIN - SECONDS))
+    [ "$end" -le "$latest" ] || end=$latest
   fi
   [ "$end" -gt "$now" ] || return 0
   sleep $((end - now)) &
