@@ -650,6 +650,178 @@ test_stopfailure_paced_rewake_honors_afk_and_need_after_wait() {
   pass "auto-arm: a paced StopFailure rewake stands down when AFK or a lost need appears during its wait"
 }
 
+# The transcript record Claude Code writes for a turn refused at the usage
+# limit, shortened to the fields the hook reads.
+limit_record() {  # <reset-epoch>
+  printf '{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","apiErrorStatus":429,"quotaLimits":{"status":"rejected","resetsAt":%s,"rateLimitType":"seven_day"}}\n' "$1"
+}
+
+# Start the hook in the background on a StopFailure payload. Its output lands in
+# <dir>/hook-out, its finish time in <dir>/hook-done, then its exit status in
+# <dir>/hook-rc. Cases keep every reset time under 30 seconds away, so a hook
+# that outlives a failed assertion still ends by itself.
+start_stopfailure_hook() {  # <dir> <error> <transcript>
+  local dir=$1 payload
+  payload="{\"session_id\":\"sess-autoarm\",\"hook_event_name\":\"StopFailure\",\"error\":\"$2\",\"transcript_path\":\"$3\"}"
+  (
+    rc=0
+    run_autoarm "$dir" "$payload" > "$dir/hook-out" 2>/dev/null || rc=$?
+    date +%s > "$dir/hook-done"
+    echo "$rc" > "$dir/hook-rc"
+  ) &
+}
+
+await_stopfailure_hook() {  # <dir> <max-seconds>
+  local deadline=$(( $(date +%s) + $2 ))
+  while [ ! -s "$1/hook-rc" ]; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 0.1
+  done
+}
+
+# At the usage limit every woken turn is refused at once, so the hook waits for
+# the reset the transcript records. The first refused turn has no cooldown
+# record yet and must wait too.
+test_stopfailure_usage_limit_waits_for_reset() {
+  local dir reset
+  dir=$(make_primary_dir "$TMP_ROOT/limit-wait")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+  reset=$(( $(date +%s) + 5 ))
+  # The refusal is not the last record, and the one after it can be large.
+  { limit_record "$reset"; printf '{"type":"system","text":"%070000d"}\n' 0; } > "$dir/transcript.jsonl"
+  start_stopfailure_hook "$dir" rate_limit "$dir/transcript.jsonl"
+  await_stopfailure_hook "$dir" 20 || fail "the usage-limit wait did not end after its reset time"
+  expect_code 2 "$(cat "$dir/hook-rc")" "the wake must still be delivered once the usage limit resets"
+  [ "$(cat "$dir/hook-done")" -ge "$reset" ] \
+    || fail "a first refused turn was woken again before its usage limit reset"
+  assert_contains "$(cat "$dir/hook-out")" "stale: fixture-win actionable" "the wake after the usage-limit wait must carry its reason line"
+  [ "$(epoch_outcome "$dir")" = rewake ] || fail "the wake after the usage-limit wait must record outcome=rewake, got: $(epoch_outcome "$dir")"
+  pass "auto-arm: a StopFailure at the usage limit waits for the recorded reset and then delivers"
+}
+
+# A reset can be days away, so one wait is capped, and it always ends before
+# Claude's own hook timeout, whose late exit 2 is thrown away.
+test_stopfailure_usage_limit_wait_is_bounded() {
+  local dir bound start reset
+  for bound in cap hook-timeout; do
+    dir=$(make_primary_dir "$TMP_ROOT/limit-$bound")
+    : > "$dir/state/task.meta"
+    write_arm_fixture "$dir" actionable
+    start=$(date +%s)
+    reset=$((start + 28))
+    limit_record "$reset" > "$dir/transcript.jsonl"
+    if [ "$bound" = cap ]; then
+      FM_CLAUDE_STOPFAILURE_LIMIT_WAIT=3 start_stopfailure_hook "$dir" rate_limit "$dir/transcript.jsonl"
+    else
+      FM_CLAUDE_STOPFAILURE_HOOK_TIMEOUT=125 start_stopfailure_hook "$dir" rate_limit "$dir/transcript.jsonl"
+    fi
+    await_stopfailure_hook "$dir" 15 || fail "$bound: the usage-limit wait outlived its bound"
+    expect_code 2 "$(cat "$dir/hook-rc")" "$bound: a bounded usage-limit wait must still deliver its wake"
+    [ "$(cat "$dir/hook-done")" -ge $((start + 3)) ] || fail "$bound: the usage-limit wait was skipped"
+    [ "$(cat "$dir/hook-done")" -lt "$reset" ] || fail "$bound: the usage-limit wait ran to the reset"
+  done
+  pass "auto-arm: a usage-limit wait ends at its cap and before the hook timeout"
+}
+
+# The wait can last an hour, so each gate the commit applies is rechecked during
+# it. A wake main already handled (the limit was lifted early) re-arms.
+test_stopfailure_usage_limit_wait_rechecks_gates() {
+  local dir case_name want
+  for case_name in afk need superseded acked; do
+    dir=$(make_primary_dir "$TMP_ROOT/limit-gate-$case_name")
+    : > "$dir/state/task.meta"
+    write_arm_fixture "$dir" actionable
+    limit_record $(( $(date +%s) + 28 )) > "$dir/transcript.jsonl"
+    FM_CLAUDE_STOPFAILURE_LIMIT_RECHECK=1 start_stopfailure_hook "$dir" rate_limit "$dir/transcript.jsonl"
+    for _ in $(seq 1 100); do
+      [ -e "$dir/state/successor-ran" ] && break
+      sleep 0.05
+    done
+    sleep 1
+    [ ! -e "$dir/hook-rc" ] || fail "$case_name: the hook did not wait for the usage limit"
+    want=0
+    case "$case_name" in
+      afk) : > "$dir/state/.afk" ;;
+      need) rm -f "$dir/state/task.meta" ;;
+      superseded)
+        printf 'epoch=999 owner_pid=1 outcome=arming updated_at=%s\nfixture-superseder-identity\n' "$(date +%s)" \
+          > "$dir/state/.claude-autoarm-epoch"
+        ;;
+      acked)
+        printf 'acked:downtime:fixture-generation\n' > "$dir/state/.watcher-down"
+        want=2
+        ;;
+    esac
+    await_stopfailure_hook "$dir" 12 || fail "$case_name: the change did not end the usage-limit wait"
+    expect_code "$want" "$(cat "$dir/hook-rc")" "$case_name: the change must end the usage-limit wait on its existing path"
+    case "$case_name" in
+      afk) [ "$(epoch_outcome "$dir")" = afk ] || fail "AFK during the usage-limit wait must record outcome=afk" ;;
+      need) [ "$(epoch_outcome "$dir")" = clean ] || fail "a vanished need during the usage-limit wait must record outcome=clean" ;;
+      superseded) assert_grep 'epoch=999 ' "$dir/state/.claude-autoarm-epoch" "a superseded waiter must leave the newer claim alone" ;;
+      acked)
+        assert_contains "$(cat "$dir/hook-out")" "auto-arm re-armed" "a wake handled during the wait must re-arm"
+        [ "$(wc -l < "$dir/state/arm-ran" | tr -d ' ')" -eq 2 ] || fail "a wake handled during the wait must re-arm exactly once"
+        ;;
+    esac
+  done
+  pass "auto-arm: AFK, a lost need, a newer claim, or a handled wake ends a usage-limit wait at once"
+}
+
+# The handling successor keeps watching during the wait, and its next close
+# republishes the recovery marker. That notice belongs to the pending wake.
+test_stopfailure_usage_limit_wait_keeps_a_later_notice() {
+  local dir reset
+  dir=$(make_primary_dir "$TMP_ROOT/limit-later-notice")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+  reset=$(( $(date +%s) + 7 ))
+  limit_record "$reset" > "$dir/transcript.jsonl"
+  FM_CLAUDE_STOPFAILURE_LIMIT_RECHECK=1 start_stopfailure_hook "$dir" rate_limit "$dir/transcript.jsonl"
+  for _ in $(seq 1 100); do
+    [ -e "$dir/state/successor-ran" ] && break
+    sleep 0.05
+  done
+  printf 'pending:downtime:later-generation\n' > "$dir/state/.watcher-down"
+  await_stopfailure_hook "$dir" 20 || fail "the wait with a later notice did not end after its reset time"
+  expect_code 2 "$(cat "$dir/hook-rc")" "a later notice must be delivered with the waiting wake"
+  [ "$(cat "$dir/hook-done")" -ge "$reset" ] || fail "a later notice ended the usage-limit wait early"
+  assert_grep 'recovery_generation=later-generation' "$dir/state/.claude-autoarm-epoch" "the delivered wake must cover the later notice"
+  pass "auto-arm: a notice that arrives during a usage-limit wait is delivered when the wait ends"
+}
+
+# Without a usable reset time, and for every other error, the ordinary cooldown
+# applies unchanged.
+test_stopfailure_without_usable_reset_keeps_the_cooldown() {
+  local dir case_name error start reset
+  for case_name in missing-file quoted-text past-reset other-error; do
+    dir=$(make_primary_dir "$TMP_ROOT/limit-fallback-$case_name")
+    : > "$dir/state/task.meta"
+    write_arm_fixture "$dir" actionable
+    error=rate_limit
+    start=$(date +%s)
+    reset=$((start + 28))
+    case "$case_name" in
+      missing-file) : ;;
+      quoted-text)
+        # Tool output that quotes a real record is text, not a record.
+        printf '{"type":"user","message":{"content":"%s"}}\n' "$(limit_record "$reset" | sed 's/"/\\"/g')" > "$dir/transcript.jsonl"
+        ;;
+      past-reset) limit_record $((start - 60)) > "$dir/transcript.jsonl" ;;
+      other-error)
+        error=server_error
+        limit_record "$reset" > "$dir/transcript.jsonl"
+        ;;
+    esac
+    : > "$dir/state/.claude-autoarm-stopfailure-rewake"
+    FM_CLAUDE_STOPFAILURE_REWAKE_COOLDOWN=4 start_stopfailure_hook "$dir" "$error" "$dir/transcript.jsonl"
+    await_stopfailure_hook "$dir" 15 || fail "$case_name: the ordinary cooldown was replaced by a longer wait"
+    expect_code 2 "$(cat "$dir/hook-rc")" "$case_name: the paced wake must be delivered"
+    [ "$(cat "$dir/hook-done")" -ge $((start + 4)) ] || fail "$case_name: the ordinary cooldown was skipped"
+  done
+  pass "auto-arm: a StopFailure without a usable reset time keeps the ordinary cooldown"
+}
+
 # An arm that attached to a peer cycle returns when that cycle ends with the wake
 # the peer delivered. Pi, omp, and OpenCode start the next arm before notifying
 # the model; the hook must do the same, naming the closed arm as the successor's
@@ -2506,6 +2678,11 @@ test_actionable_close_with_live_successor_rewakes_once
 test_stopfailure_close_rewakes_paced_per_cooldown
 test_stopfailure_failure_continuations_are_paced
 test_stopfailure_paced_rewake_honors_afk_and_need_after_wait
+test_stopfailure_usage_limit_waits_for_reset
+test_stopfailure_usage_limit_wait_is_bounded
+test_stopfailure_usage_limit_wait_rechecks_gates
+test_stopfailure_usage_limit_wait_keeps_a_later_notice
+test_stopfailure_without_usable_reset_keeps_the_cooldown
 test_attached_cycle_end_starts_handling_successor
 test_unconfirmed_handling_successor_still_rewakes
 test_failed_close_rewakes_with_failure_banner
