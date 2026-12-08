@@ -125,6 +125,18 @@
 #     delayed, never dropped, because after an error end it is the only thing
 #     that guarantees another hook firing; a newer generation that supersedes
 #     the waiting claim owns continuity instead.
+#     A turn refused at the usage limit (payload error "rate_limit") waits for
+#     the limit's reset instead, even with no earlier continuation recorded,
+#     because every turn woken before it is refused too. The reset time is
+#     quotaLimits.resetsAt of the newest refusal record in the last 512 KiB of
+#     the payload's transcript_path; without a usable future one the cooldown
+#     above applies alone. One wait lasts at most
+#     FM_CLAUDE_STOPFAILURE_LIMIT_WAIT seconds (default 3600) and ends 120s
+#     before the hook timeout (FM_CLAUDE_STOPFAILURE_HOOK_TIMEOUT, default
+#     28800, the tracked registration). Every FM_CLAUDE_STOPFAILURE_LIMIT_RECHECK
+#     seconds (default 15) it rechecks AFK, the need, the claim, and for a rewake
+#     the session lock and recovery marker, and a change ends it. The handling
+#     successor watches meanwhile; what it queues is delivered with this wake.
 #
 # The epoch ledger state/.claude-autoarm-epoch records the latest claim
 # generation and outcome, and binds rewake outcomes to the session-lock pid and
@@ -181,6 +193,21 @@ STOPFAIL_REWAKE_MARKER="$STATE/.claude-autoarm-stopfailure-rewake"
 STOPFAIL_REWAKE_COOLDOWN=${FM_CLAUDE_STOPFAILURE_REWAKE_COOLDOWN:-300}
 case "$STOPFAIL_REWAKE_COOLDOWN" in ''|*[!0-9]*) STOPFAIL_REWAKE_COOLDOWN=300 ;; esac
 STOPFAIL_REWAKE_COOLDOWN=$((10#$STOPFAIL_REWAKE_COOLDOWN))
+# One usage-limit wait per firing: the reset time stays in the transcript after
+# main is served again, so a re-armed close must not wait on it twice.
+STOPFAIL_LIMIT_WAITED=0
+STOPFAIL_LIMIT_WAIT=${FM_CLAUDE_STOPFAILURE_LIMIT_WAIT:-3600}
+case "$STOPFAIL_LIMIT_WAIT" in ''|*[!0-9]*) STOPFAIL_LIMIT_WAIT=3600 ;; esac
+STOPFAIL_LIMIT_RECHECK=${FM_CLAUDE_STOPFAILURE_LIMIT_RECHECK:-15}
+case "$STOPFAIL_LIMIT_RECHECK" in ''|*[!0-9]*|0*) STOPFAIL_LIMIT_RECHECK=15 ;; esac
+# The tracked StopFailure timeout in .claude/settings.json, and how long before
+# it a usage-limit wait ends so the wake is delivered in time.
+STOPFAIL_HOOK_TIMEOUT=${FM_CLAUDE_STOPFAILURE_HOOK_TIMEOUT:-28800}
+case "$STOPFAIL_HOOK_TIMEOUT" in ''|*[!0-9]*) STOPFAIL_HOOK_TIMEOUT=28800 ;; esac
+STOPFAIL_HOOK_MARGIN=120
+# How much of the transcript's end is searched for the refusal record. Other
+# records can follow it, one of them about 70 KB.
+STOPFAIL_TRANSCRIPT_TAIL=524288
 # Only this invocation's commit must survive an interruption as a final rewake.
 AUTOARM_COMMITTED_ALARM=0
 # The guard's attended-block budget (bin/fm-turnend-guard.sh --claude owns the
@@ -335,20 +362,27 @@ MY_GEN=$FM_AUTOARM_MY_GEN
 # a generation that still owns its claim re-arms (rearm_after_refused_rewake).
 autoarm_commit() {  # <outcome> [marker-file] [interrupted-session-identity]
   local outcome=$1 marker=${2:-} marker_identity=${3:-} session_pid recovery
-  stopfailure_pace
+  stopfailure_pace "$outcome"
   if [ "$outcome" = rewake ]; then
-    fm_session_lock_owned_by_self "$STATE" || return 2
+    rewake_deliverable || return 2
     session_pid=$(sed -n '1p' "$STATE/.lock" 2>/dev/null || true)
-    fm_recovery_marker_snapshot "$STATE/.watcher-down" || return 2
-    case "$FM_RECOVERY_MARKER_TOKEN" in
-      pending:downtime:*|announced:downtime:*) recovery=${FM_RECOVERY_MARKER_TOKEN##*:} ;;
-      *) return 2 ;;
-    esac
+    recovery=${FM_RECOVERY_MARKER_TOKEN##*:}
     fm_autoarm_write_owned "$STATE" "$MY_GEN" "$outcome" "$marker" "$session_pid" "$recovery" || return
   else
     fm_autoarm_write_owned "$STATE" "$MY_GEN" "$outcome" "$marker" '' '' "$marker_identity" "$SESSION_ID" || return
   fi
   stopfailure_paced
+}
+
+# True while a rewake may commit: this session holds the lock and the recovery
+# marker, left in FM_RECOVERY_MARKER_TOKEN, still names unhandled downtime.
+rewake_deliverable() {
+  fm_session_lock_owned_by_self "$STATE" || return 1
+  fm_recovery_marker_snapshot "$STATE/.watcher-down" || return 1
+  case "$FM_RECOVERY_MARKER_TOKEN" in
+    pending:downtime:*|announced:downtime:*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # Best-effort ownership-checked record for exit-0 paths, where supersession
@@ -357,21 +391,65 @@ autoarm_record() {  # <outcome>
   fm_autoarm_write_owned "$STATE" "$MY_GEN" "$1" >/dev/null 2>&1 || true
 }
 
+# Print the Unix second the usage limit resets, when this firing's turn was
+# refused at that limit and the transcript records a reset after <now>. Records
+# are matched by their own top-level fields, never by text, because transcripts
+# quote these words in tool output.
+usage_limit_reset() {  # <now>
+  local transcript reset
+  transcript=$(printf '%s' "$PAYLOAD" \
+    | jq -r 'select(.error == "rate_limit") | .transcript_path | strings' 2>/dev/null) || return 1
+  [ -f "$transcript" ] || return 1
+  reset=$(tail -c "$STOPFAIL_TRANSCRIPT_TAIL" -- "$transcript" 2>/dev/null | jq -Rr '
+    fromjson? | select(type == "object" and .type == "assistant"
+      and .isApiErrorMessage == true and .error == "rate_limit")
+    | (.quotaLimits | objects | select(.status == "rejected") | .resetsAt | numbers) // "none"
+  ' 2>/dev/null | tail -n 1)
+  case "$reset" in ''|*[!0-9]*|???????????*) return 1 ;; esac
+  [ "$reset" -gt "$1" ] || return 1
+  printf '%s\n' "$reset"
+}
+
+# True while every gate the coming commit of <outcome> applies still holds.
+stopfailure_wait_holds() {  # <outcome>
+  [ ! -e "$STATE/.afk" ] || return 1
+  need_supervision || return 1
+  fm_autoarm_still_owner "$STATE" "$MY_GEN" || return 1
+  [ "$1" != rewake ] || rewake_deliverable
+}
+
 # Before a StopFailure-triggered commit that delivers an exit-2 continuation,
-# wait out whatever remains of the previous one's cooldown, and record the
-# committed one so the next is paced in turn (header "StopFailure storm
-# bound"). A Stop firing is never paced. The wait is interruptible so the
-# signal traps still run promptly, and a firing that waited goes silent when
-# AFK appeared or the supervision need vanished meanwhile.
-stopfailure_pace() {
-  local m remaining
+# wait out whatever remains of the previous one's cooldown, or a usage limit
+# that resets later, and record the committed one so the next is paced in turn
+# (header "StopFailure storm bound"). A Stop firing is never paced. The wait is
+# interruptible so the signal traps still run promptly, and a firing that waited
+# goes silent when AFK appeared or the supervision need vanished meanwhile. A
+# usage-limit wait sleeps in short steps and ends as soon as a gate closes.
+stopfailure_pace() {  # <outcome>
+  local m now end reset latest step
   [ "$HOOK_EVENT_NAME" = StopFailure ] || return 0
+  now=$(date +%s)
   m=$(fm_sup_stat_mtime "$STOPFAIL_REWAKE_MARKER" 2>/dev/null || true)
-  [ -n "$m" ] || return 0
-  remaining=$(( m + STOPFAIL_REWAKE_COOLDOWN - $(date +%s) ))
-  [ "$remaining" -gt 0 ] || return 0
-  sleep "$remaining" &
-  wait "$!" 2>/dev/null || true
+  end=$(( ${m:-0} + STOPFAIL_REWAKE_COOLDOWN ))
+  step=$((end - now))
+  if [ "$STOPFAIL_LIMIT_WAITED" -eq 0 ] && reset=$(usage_limit_reset "$now"); then
+    STOPFAIL_LIMIT_WAITED=1
+    latest=$((now + 10#$STOPFAIL_LIMIT_WAIT))
+    [ "$reset" -le "$latest" ] || reset=$latest
+    [ "$end" -ge "$reset" ] || end=$reset
+    # SECONDS counts from this hook's start, which is when its timeout began.
+    latest=$((now + 10#$STOPFAIL_HOOK_TIMEOUT - STOPFAIL_HOOK_MARGIN - SECONDS))
+    [ "$end" -le "$latest" ] || end=$latest
+    step=$STOPFAIL_LIMIT_RECHECK
+  fi
+  [ "$end" -gt "$now" ] || return 0
+  while [ "$end" -gt "$now" ]; do
+    [ "$step" -le $((end - now)) ] || step=$((end - now))
+    sleep "$step" &
+    wait "$!" 2>/dev/null || true
+    stopfailure_wait_holds "$1" || break
+    now=$(date +%s)
+  done
   if [ -e "$STATE/.afk" ]; then
     autoarm_record afk
   elif ! need_supervision; then
@@ -410,7 +488,7 @@ stopfailure_paced() {
 # 1 on any other refusal or uncertainty.
 autoarm_commit_attended_alarm() {
   local session_id budget_session budget_count rc=1 i=0
-  stopfailure_pace
+  stopfailure_pace failed-suppressed
   fm_lock_try_acquire "$OWNER_LOCK" || return 1
   while ! fm_lock_try_acquire "$BUDGET_LOCK"; do
     if [ "$i" -ge 20 ]; then
@@ -530,6 +608,8 @@ autoarm_exit_suppressed() {  # <cause> [interrupted-session-identity]
 handle_autoarm_signal() {
   local signal=$1
   trap - HUP TERM INT
+  # An interrupted hook may not have long to live: only the cooldown paces it.
+  STOPFAIL_LIMIT_WAITED=1
   if [ -n "${ARM_PID:-}" ]; then
     kill -TERM "$ARM_PID" 2>/dev/null || true
     wait "$ARM_PID" 2>/dev/null || true
