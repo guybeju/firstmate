@@ -182,7 +182,7 @@ _fm_parent_channel_latest_for_key() {  # <path> <key> <out-var>
     while IFS= read -r __fm_pc_line || [ -n "$__fm_pc_line" ]; do
       [ "$(_fm_decision_key "$__fm_pc_line" '')" = "$2" ] || continue
       _fm_status_untimed "$__fm_pc_line" __fm_pc_last
-    done < <(grep -F "[key=$2]" "$1" || true)
+    done < <(grep -aF "[key=$2]" "$1" || true)
   fi
   printf -v "$3" '%s' "$__fm_pc_last"
 }

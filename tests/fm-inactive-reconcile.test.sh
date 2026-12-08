@@ -1666,6 +1666,28 @@ test_wait_relay_main_home_publishes_nothing() {
   pass "wait relay publishes nothing from a main home"
 }
 
+test_wait_relay_counts_occurrences_past_a_nul_byte() {
+  local channel
+  require_tasks_axi "wait relay NUL byte" || return 0
+  wait_world wait-nul
+  channel=$(parent_channel)
+  # A NUL byte anywhere in the channel makes grep call the file binary; the
+  # earlier occurrence after it must still count, so the next one is 2.
+  mkdir -p "$(dirname "$channel")"
+  printf 'working: before\n\0\0\0\n%s\n%s\n' \
+    'needs-decision [key=wait-nul-row-1] [at=1795700000]: parked wait nul-row: Earlier: r' \
+    'resolved [key=wait-nul-row-1] [at=1795700100]: closed' > "$channel"
+  [ "$(tr -d '\000' < "$channel" | wc -c)" -lt "$(wc -c < "$channel")" ] \
+    || fail "the fixture lost its NUL bytes"
+  parked_row "$MATE" nul-row "Held again" r
+  FM_WAIT_RELAY_NOW=1795737600 run_reconcile "$MATE" >/dev/null
+  [ "$(grep -ac '^needs-decision \[key=wait-nul-row-2\]' "$channel")" = 1 ] \
+    || fail "a NUL byte hid the earlier occurrence, so the wait did not open as wait-nul-row-2"
+  [ "$(grep -ac '^needs-decision \[key=wait-nul-row-1\]' "$channel")" = 1 ] \
+    || fail "the wait restarted its occurrence count at 1"
+  pass "wait relay counts earlier occurrences past a NUL byte in the channel"
+}
+
 test_wait_relay_failed_read_changes_nothing() {
   local channel
   require_tasks_axi "wait relay failed read" || return 0
@@ -1776,5 +1798,6 @@ test_wait_relay_remote_route_writes_parent_replies
 test_wait_relay_main_home_publishes_nothing
 test_wait_relay_failed_read_changes_nothing
 test_wait_relay_stays_inside_the_scan_budget
+test_wait_relay_counts_occurrences_past_a_nul_byte
 
 echo "all inactive reconciliation tests passed"

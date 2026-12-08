@@ -290,7 +290,7 @@ fresh_occurrence() {  # <task-id> <channel-path>
     printf '1\n'
     return 0
   fi
-  grep -F "[key=wait-$task-" "$channel" 2>/dev/null | awk -v prefix="[key=wait-$task-" '
+  grep -aF "[key=wait-$task-" "$channel" 2>/dev/null | awk -v prefix="[key=wait-$task-" '
     {
       p = index($0, prefix)
       if (p == 0) next
