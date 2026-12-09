@@ -419,7 +419,7 @@ While that session remains current, interruptions use the ordinary failure progr
 An interruption notice carries the producing session's lock-holder identity and recorded session id, which are rechecked under the auto-arm owner lock before committing the failure.
 Before taking its first generation, a replacement that no longer matches that session clears the interrupted episode's notice, attended alarm, and block budget, so its first genuine failure can notify even if a process number and executable path are reused.
 Empty legacy markers and ordinary failure notices retain their existing behavior.
-Claude drops that exit 2 when it terminated the hook at the configured timeout itself, so a park that outlives the timeout ends without a rewake (`bin/fm-claude-stop-autoarm.sh` header).
+Claude drops that exit 2 when it terminated the hook at the configured timeout itself, so the hook ends a plain-arm park at a boundary before that timeout, and a park that still outlives it ends without a rewake (`bin/fm-claude-stop-autoarm.sh` header).
 
 The first fresh exhausted-failure epoch preserves its handoff without consuming a blocked-stop count.
 Later fresh failed epochs advance the same monotonic progression instead of resetting it.

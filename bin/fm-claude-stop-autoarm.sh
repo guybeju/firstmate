@@ -49,12 +49,24 @@
 #     kills arm and watcher together, and the hook TERMs the arm with itself.
 #     HUP, TERM, and INT follow the session-aware interruption contract in
 #     docs/turnend-guard.md. Claude does not deliver the exit 2 of a hook it
-#     terminated at the configured timeout
-#     as a rewake (measured on Claude Code 2.1.278 and 2.1.281,
-#     docs/verification/supervision.md), so a park that outlives that timeout
-#     records the failure durably without waking an idle primary. Nothing
-#     shortens a quiet park, because no-change heartbeats are absorbed without
-#     closing the arm.
+#     terminated at the configured timeout as a rewake (measured on Claude Code
+#     2.1.278 and 2.1.281, docs/verification/supervision.md), and the watcher
+#     absorbs no-change heartbeats, so only the park boundary below keeps a
+#     quiet park from reaching that timeout without waking an idle primary.
+#   - Park boundary: the hook timeout is FM_CLAUDE_AUTOARM_HOOK_TIMEOUT
+#     (default 28800, the timeout both tracked registrations carry). Before each
+#     plain arm it runs, the owner records this generation's park deadline,
+#     FM_CLAUDE_AUTOARM_PARK_SECONDS after this hook started (by default a
+#     sixteenth of the hook timeout before it, the supervision host's 27000 s
+#     under 28800 s; only a positive integer below the timeout replaces it), and
+#     removes it when that arm returns or a signal ends the hook. The watcher
+#     the arm parks on, including one an earlier hook's handling successor
+#     started, closes its cycle at the deadline with one ordinary heartbeat
+#     wake, which this hook delivers like any other close: it counts as no
+#     failure, raises no notice, and the next turn end arms again.
+#     bin/fm-wake-lib.sh ("Claude plain-arm park boundary") owns the record. A
+#     claim first removes any record an earlier generation left, and the
+#     supervision host keeps its own boundary, so none is recorded for it.
 #   - Handling successor: Pi, omp, and OpenCode start the next arm before they
 #     deliver an actionable wake, so the fleet stays covered while the model
 #     handles it. After an actionable close, including an attached peer cycle
@@ -132,11 +144,12 @@
 #     the payload's transcript_path; without a usable future one the cooldown
 #     above applies alone. One wait lasts at most
 #     FM_CLAUDE_STOPFAILURE_LIMIT_WAIT seconds (default 3600) and ends 120s
-#     before the hook timeout (FM_CLAUDE_STOPFAILURE_HOOK_TIMEOUT, default
-#     28800, the tracked registration). Every FM_CLAUDE_STOPFAILURE_LIMIT_RECHECK
-#     seconds (default 15) it rechecks AFK, the need, the claim, and for a rewake
-#     the session lock and recovery marker, and a change ends it. The handling
-#     successor watches meanwhile; what it queues is delivered with this wake.
+#     before the hook timeout ("Park boundary" above). Every
+#     FM_CLAUDE_STOPFAILURE_LIMIT_RECHECK seconds (default 15) it rechecks AFK,
+#     the need, the claim, and for a rewake the session lock and recovery
+#     marker, and a change ends it. The handling successor watches meanwhile,
+#     with no park deadline recorded, so the park boundary never ends this
+#     wait; what the successor queues is delivered with this wake.
 #
 # The epoch ledger state/.claude-autoarm-epoch records the latest claim
 # generation and outcome, and binds rewake outcomes to the session-lock pid and
@@ -200,11 +213,16 @@ STOPFAIL_LIMIT_WAIT=${FM_CLAUDE_STOPFAILURE_LIMIT_WAIT:-3600}
 case "$STOPFAIL_LIMIT_WAIT" in ''|*[!0-9]*) STOPFAIL_LIMIT_WAIT=3600 ;; esac
 STOPFAIL_LIMIT_RECHECK=${FM_CLAUDE_STOPFAILURE_LIMIT_RECHECK:-15}
 case "$STOPFAIL_LIMIT_RECHECK" in ''|*[!0-9]*|0*) STOPFAIL_LIMIT_RECHECK=15 ;; esac
-# The tracked StopFailure timeout in .claude/settings.json, and how long before
-# it a usage-limit wait ends so the wake is delivered in time.
-STOPFAIL_HOOK_TIMEOUT=${FM_CLAUDE_STOPFAILURE_HOOK_TIMEOUT:-28800}
-case "$STOPFAIL_HOOK_TIMEOUT" in ''|*[!0-9]*) STOPFAIL_HOOK_TIMEOUT=28800 ;; esac
+# The timeout of this hook's tracked registrations in .claude/settings.json, the
+# one value the park boundary and the usage-limit wait are both derived from
+# (header "Park boundary"), and how long before it a usage-limit wait ends so
+# the wake is delivered in time.
+HOOK_TIMEOUT=${FM_CLAUDE_AUTOARM_HOOK_TIMEOUT:-28800}
+case "$HOOK_TIMEOUT" in ''|0*|*[!0-9]*|???????????*) HOOK_TIMEOUT=28800 ;; esac
 STOPFAIL_HOOK_MARGIN=120
+PARK_SECONDS=${FM_CLAUDE_AUTOARM_PARK_SECONDS:-}
+case "$PARK_SECONDS" in ''|0*|*[!0-9]*|???????????*) PARK_SECONDS=$HOOK_TIMEOUT ;; esac
+[ "$PARK_SECONDS" -lt "$HOOK_TIMEOUT" ] || PARK_SECONDS=$((HOOK_TIMEOUT - HOOK_TIMEOUT / 16))
 # How much of the transcript's end is searched for the refusal record. Other
 # records can follow it, one of them about 70 KB.
 STOPFAIL_TRANSCRIPT_TAIL=524288
@@ -351,6 +369,9 @@ if [ "$CLAIM_RC" -ne 0 ]; then
 fi
 MY_GEN=$FM_AUTOARM_MY_GEN
 [ -n "$MY_GEN" ] || exit 0
+# SECONDS counts from this hook's start, which is when its timeout began.
+PARK_DEADLINE=$(( $(date +%s) - SECONDS + PARK_SECONDS ))
+fm_autoarm_park_deadline_clear "$STATE"
 
 # Commit <outcome> (optionally with the once-per-episode notice marker) for
 # this generation. Success means this generation's translation WINS and the
@@ -438,7 +459,7 @@ stopfailure_pace() {  # <outcome>
     [ "$reset" -le "$latest" ] || reset=$latest
     [ "$end" -ge "$reset" ] || end=$reset
     # SECONDS counts from this hook's start, which is when its timeout began.
-    latest=$((now + 10#$STOPFAIL_HOOK_TIMEOUT - STOPFAIL_HOOK_MARGIN - SECONDS))
+    latest=$((now + HOOK_TIMEOUT - STOPFAIL_HOOK_MARGIN - SECONDS))
     [ "$end" -le "$latest" ] || end=$latest
     step=$STOPFAIL_LIMIT_RECHECK
   fi
@@ -595,9 +616,10 @@ autoarm_exit_suppressed() {  # <cause> [interrupted-session-identity]
 }
 
 # Claude terminates the complete async-hook process tree when the configured
-# hook timeout expires. The arm is intentionally allowed to follow a healthy
-# watcher until its next wake, so that wait cannot be shortened without adding
-# artificial turns. Translate a host interruption through the ordinary durable
+# hook timeout expires. The arm follows a healthy watcher until its next wake,
+# and the park boundary (header) makes that wake come before the timeout, so a
+# timeout here means the boundary did not end the park in time. Translate a host
+# interruption through the ordinary durable
 # failure protocol instead: the winning generation records a terminal outcome,
 # creates the episode marker, and exits 2 so Claude delivers a recovery turn -
 # except after Claude's own timeout kill, whose exit 2 is dropped (header).
@@ -614,6 +636,7 @@ handle_autoarm_signal() {
     kill -TERM "$ARM_PID" 2>/dev/null || true
     wait "$ARM_PID" 2>/dev/null || true
   fi
+  fm_autoarm_park_deadline_clear "$STATE" "$MY_GEN"
   [ -z "${OUT:-}" ] || rm -f "$OUT" 2>/dev/null || true
   if ! fm_autoarm_session_matches "$STATE" "$SESSION_IDENTITY" "$SESSION_ID"; then
     autoarm_record session-ended
@@ -762,7 +785,11 @@ while :; do
         FM_WARM_COMPACT_TRANSCRIPT=$(printf '%s' "$PAYLOAD" | jq -r '.transcript_path // empty' 2>/dev/null) \
         "$SCRIPT_DIR/fm-supervision-host.sh" park >"${OUT:-/dev/null}" 2>&1 || HOST_RC=$?
     else
+      fm_autoarm_park_deadline_write "$STATE" "$MY_GEN" "$PARK_DEADLINE" \
+        || printf 'firstmate watcher auto-arm could not record its park boundary in %s, so this park can run until the hook timeout.\n' "$STATE" >&2
       run_arm "$OUT"
+      # Before any handling successor starts, so its watcher never sees a due deadline.
+      fm_autoarm_park_deadline_clear "$STATE" "$MY_GEN"
     fi
 
     # AFK may have appeared mid-cycle: the daemon owns triage now, so suppress

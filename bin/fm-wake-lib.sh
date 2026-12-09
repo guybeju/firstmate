@@ -2734,6 +2734,51 @@ fm_autoarm_release_abandoned() {  # <state-dir> [grace]
   return 1
 }
 
+# --- Claude plain-arm park boundary --------------------------------------------
+# While its plain arm is parked, the Claude Stop hook (bin/fm-claude-stop-autoarm.sh
+# header, "Park boundary") records the Unix second by which that park must end in
+# state/.claude-autoarm-park-deadline, as "deadline=<second> epoch=<generation>".
+# The watcher (bin/fm-watch.sh) reads it on every poll and closes its cycle with
+# one heartbeat once it is due. A record is due only while the epoch ledger still
+# names its generation arming under the live owner that took the claim, so a
+# record that a dead, finished, or superseded hook left behind closes nothing.
+
+fm_autoarm_park_deadline_write() {  # <state-dir> <gen> <deadline>
+  local file="$1/.claude-autoarm-park-deadline" tmp
+  tmp="$file.tmp.${BASHPID:-$$}"
+  if printf 'deadline=%s epoch=%s\n' "$3" "$2" > "$tmp" 2>/dev/null \
+    && mv -f "$tmp" "$file" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+  return 1
+}
+
+# Remove the record; with <gen>, only a record that generation wrote.
+fm_autoarm_park_deadline_clear() {  # <state-dir> [gen]
+  local file="$1/.claude-autoarm-park-deadline"
+  if [ -n "${2:-}" ] && [ "$(_fm_autoarm_epoch_field "$file" epoch 2>/dev/null)" != "$2" ]; then
+    return 0
+  fi
+  rm -f "$file" 2>/dev/null || true
+}
+
+fm_autoarm_park_boundary_due() {  # <state-dir>
+  local state=$1 file deadline gen now current
+  file="$state/.claude-autoarm-park-deadline"
+  [ -f "$file" ] || return 1
+  deadline=$(_fm_autoarm_epoch_field "$file" deadline) || return 1
+  gen=$(_fm_autoarm_epoch_field "$file" epoch) || return 1
+  case "$deadline" in ''|*[!0-9]*|???????????*) return 1 ;; esac
+  fm_epoch_seconds_to now
+  [ "$now" -ge "$((10#$deadline))" ] || return 1
+  fm_autoarm_ledger_read "$state" || return 1
+  [ "$FM_AUTOARM_GEN" = "$gen" ] && [ "$FM_AUTOARM_OUTCOME" = arming ] || return 1
+  [ -n "$FM_AUTOARM_IDENTITY" ] && fm_pid_alive "$FM_AUTOARM_OWNER" || return 1
+  current=$(fm_pid_identity "$FM_AUTOARM_OWNER" 2>/dev/null) || return 1
+  [ "$current" = "$FM_AUTOARM_IDENTITY" ]
+}
+
 fm_wake_clean_field() {
   LC_ALL=C tr '\t\r\n' '   '
 }
