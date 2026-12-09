@@ -664,6 +664,24 @@ test_optional_event_time() {
   pass "optional event time preserves parsing and legacy unknown time"
 }
 
+test_keyed_append_reads_past_a_nul_byte() {
+  local dir path line before
+  dir=$(make_case keyed-nul)
+  . "$ROOT/bin/fm-parent-channel-lib.sh"
+  # A NUL byte anywhere in a channel file makes grep call the file binary; the
+  # keyed line after it must still be found, so a repeat is not sent twice.
+  path="$dir/state/nul.status"
+  line='needs-decision [key=nul-repeat]: choose: A or B'
+  printf 'working: before\n\0\0\0\n%s\n' "$line" > "$path"
+  [ "$(tr -d '\000' < "$path" | wc -c)" -lt "$(wc -c < "$path")" ] \
+    || fail "the fixture lost its NUL bytes"
+  before=$(wc -l < "$path")
+  fm_parent_channel_append_once "$path" "$line" nul-repeat || fail "keyed retry failed"
+  [ "$(wc -l < "$path")" -eq "$before" ] \
+    || fail "a NUL byte before a keyed line hid it, so its repeat was appended again"
+  pass "a keyed append reads past a NUL byte earlier in the channel"
+}
+
 test_captain_override_ignores_event_time() {
   local dir verb line event
   local FM_CAPTAIN_RE='done:|needs-decision:|blocked:|failed:'
@@ -804,3 +822,4 @@ test_pending_reply_escalation_matching_is_unaffected
 test_incremental_and_whole_file_folds_agree_over_correlated_lines
 test_a_cursor_written_before_this_change_is_rebuilt
 test_the_real_writers_produce_tokens_this_library_reads
+test_keyed_append_reads_past_a_nul_byte
