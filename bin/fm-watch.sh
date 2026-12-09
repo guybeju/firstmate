@@ -171,7 +171,9 @@
 #                          invalid pending retirements were preserved without
 #                          running a check or removing poll artifacts
 #   heartbeat              fleet-scan backstop found an unsurfaced captain-relevant
-#                          status, unless afk is active
+#                          status, unless afk is active; or a Claude Stop hook's
+#                          park boundary came due, which closes even a no-change
+#                          heartbeat (fm_autoarm_park_boundary_due)
 #   check: inactive-outcome bounded poll-loop reconciliation found a suspicious
 #                          inactive terminal outcome that still lacks its durable
 #                          upstream receipt
@@ -4926,11 +4928,16 @@ EOF
   # what. Time-based via .last-heartbeat mtime; interval doubles per consecutive
   # no-change heartbeat (idle fleet) up to HEARTBEAT_MAX, and resets on any
   # surfaced non-heartbeat wake or actionable heartbeat backstop.
+  # A due Claude park boundary (fm_autoarm_park_boundary_due in
+  # bin/fm-wake-lib.sh) runs the heartbeat now, whatever the cadence, and its
+  # no-change case is not absorbed.
   streak=$(cat "$STATE/.heartbeat-streak" 2>/dev/null || echo 0)
   [ "$streak" -gt 12 ] && streak=12
   hb=$(( HEARTBEAT * (1 << streak) ))
   [ "$hb" -gt "$HEARTBEAT_MAX" ] && hb=$HEARTBEAT_MAX
-  if [ "$(age_of "$STATE/.last-heartbeat")" -ge "$hb" ]; then
+  park_boundary=0
+  fm_autoarm_park_boundary_due "$STATE" && park_boundary=1
+  if [ "$park_boundary" -eq 1 ] || [ "$(age_of "$STATE/.last-heartbeat")" -ge "$hb" ]; then
     if [ "$hygiene_enabled" = 1 ] && [ -e "$hygiene_running" ]; then
       hygiene_owner=$(cat "$hygiene_running" 2>/dev/null || true)
       IFS=$'\t' read -r hygiene_pid hygiene_started <<< "$hygiene_owner"
@@ -4973,8 +4980,8 @@ EOF
     # Triage: in always-on mode a heartbeat is benign unless the cheap fleet-scan
     # turns up a captain-relevant status the per-wake path missed. Absorb the
     # no-change case (advance the schedule and back off exactly as wake() would,
-    # without exiting); the away-mode daemon, when present, owns triage and wants
-    # every heartbeat.
+    # without exiting), unless a park boundary is due; the away-mode daemon, when
+    # present, owns triage and wants every heartbeat.
     if afk_present; then
       fm_wake_append heartbeat heartbeat heartbeat || exit 1
       touch "$STATE/.last-heartbeat"
@@ -4989,7 +4996,7 @@ EOF
       mark_all_captain_relevant_surfaced || true
       wake "heartbeat" actionable
     else
-      if ! mark_all_captain_relevant_surfaced; then
+      if ! mark_all_captain_relevant_surfaced || [ "$park_boundary" -eq 1 ]; then
         fm_wake_append heartbeat heartbeat heartbeat || exit 1
         touch "$STATE/.last-heartbeat"
         wake "heartbeat"

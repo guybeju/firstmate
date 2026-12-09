@@ -214,6 +214,27 @@ printf 'watcher: attached pid=%s (beacon 2s)\n' "$$"
 exit 0
 SH
       ;;
+    records-deadline|records-deadline-failed)
+      # Notes the park deadline it parks under (or none), then closes.
+      cat >> "$dir/bin/fm-watch-arm.sh" <<'SH'
+cat "$FM_HOME/state/.claude-autoarm-park-deadline" >> "$FM_HOME/state/arm-deadlines" 2>/dev/null \
+  || echo none >> "$FM_HOME/state/arm-deadlines"
+SH
+      if [ "$kind" = records-deadline ]; then
+        cat >> "$dir/bin/fm-watch-arm.sh" <<'SH'
+printf 'pending:downtime:fixture-generation\n' > "$FM_HOME/state/.watcher-down"
+touch "$FM_HOME/state/.last-watcher-beat"
+printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+printf 'stale: fixture-win actionable\n'
+exit 0
+SH
+      else
+        cat >> "$dir/bin/fm-watch-arm.sh" <<'SH'
+printf 'watcher: FAILED - no live watcher with a fresh beacon\n'
+exit 1
+SH
+      fi
+      ;;
     attached-delivered)
       cat >> "$dir/bin/fm-watch-arm.sh" <<'SH'
 printf 'watcher: attached pid=%s (beacon 2s)\n' "$$"
@@ -714,7 +735,7 @@ test_stopfailure_usage_limit_wait_is_bounded() {
     if [ "$bound" = cap ]; then
       FM_CLAUDE_STOPFAILURE_LIMIT_WAIT=3 start_stopfailure_hook "$dir" rate_limit "$dir/transcript.jsonl"
     else
-      FM_CLAUDE_STOPFAILURE_HOOK_TIMEOUT=125 start_stopfailure_hook "$dir" rate_limit "$dir/transcript.jsonl"
+      FM_CLAUDE_AUTOARM_HOOK_TIMEOUT=125 start_stopfailure_hook "$dir" rate_limit "$dir/transcript.jsonl"
     fi
     await_stopfailure_hook "$dir" 15 || fail "$bound: the usage-limit wait outlived its bound"
     expect_code 2 "$(cat "$dir/hook-rc")" "$bound: a bounded usage-limit wait must still deliver its wake"
@@ -2241,13 +2262,15 @@ test_long_poll_grace_reaches_arm_wrapper() {
 }
 
 # Supervision-host fixture variants, installed per test as
-# <dir>/bin/fm-supervision-host.sh. Each run appends its pid to state/host-ran
-# and records the environment the hook handed it.
+# <dir>/bin/fm-supervision-host.sh. Each run appends its pid to state/host-ran,
+# records the environment the hook handed it, and notes any plain-arm park
+# deadline present as it starts in state/host-saw-deadline.
 write_host_fixture() {
   local dir=$1 kind=$2
   {
     printf '#!/usr/bin/env bash\n'
     printf 'echo "$$" >> "$FM_HOME/state/host-ran"\n'
+    printf '[ ! -e "$FM_HOME/state/.claude-autoarm-park-deadline" ] || : > "$FM_HOME/state/host-saw-deadline"\n'
     printf 'printf "gen=%%s owner=%%s primary=%%s mode=%%s\\n" "${FM_SUPERVISION_HOST_AUTOARM_GEN:-}" "${FM_SUPERVISION_HOST_OWNER_PID:-}" "${FM_SUPERVISION_HOST_PRIMARY:-}" "${1:-}" > "$FM_HOME/state/host-env"\n'
     case "$kind" in
       boundary)
@@ -2665,6 +2688,186 @@ test_fm_lock_status_still_works_with_shared_lib() {
   pass "fm-lock: shared session-lock lib preserves the status path"
 }
 
+# --- plain-arm park boundary --------------------------------------------------
+
+# A plain arm that parks the way a quiet watcher cycle does: until the park
+# deadline this hook recorded comes due by bin/fm-wake-lib.sh's own
+# fm_autoarm_park_boundary_due, the predicate the watcher closes on, and then
+# closes with the one heartbeat the watcher prints there. It gives up after 5
+# seconds. Its handling successor notes whether a park deadline was still
+# recorded when it started.
+write_park_boundary_fixture() {
+  local dir=$1
+  cat > "$dir/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+if [ -n "${FM_WATCH_PREDECESSOR_ARM_PID:-}" ]; then
+  printf 'arm=%s predecessor=%s\n' "$$" "$FM_WATCH_PREDECESSOR_ARM_PID" >> "$FM_HOME/state/successor-ran"
+  [ ! -e "$FM_HOME/state/.claude-autoarm-park-deadline" ] || : > "$FM_HOME/state/successor-saw-deadline"
+  printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+  exit 0
+fi
+echo "$$" >> "$FM_HOME/state/arm-ran"
+. "$FM_HOME/bin/fm-wake-lib.sh"
+printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+end=$(( $(date +%s) + 5 ))
+until fm_autoarm_park_boundary_due "$FM_HOME/state"; do
+  if [ "$(date +%s)" -ge "$end" ]; then
+    printf 'watcher: FAILED - cycle ended without an actionable reason\n'
+    exit 1
+  fi
+  sleep 0.1
+done
+printf 'pending:downtime:fixture-generation\n' > "$FM_HOME/state/.watcher-down"
+touch "$FM_HOME/state/.last-watcher-beat"
+printf 'heartbeat\n'
+exit 0
+SH
+  chmod +x "$dir/bin/fm-watch-arm.sh"
+}
+
+# A quiet park ends at its boundary, measured from the hook's own start, with
+# an ordinary heartbeat wake: no failure, no notice, one handling successor that
+# starts with no spent deadline left to close it, and nothing left behind.
+test_plain_arm_park_ends_at_its_boundary_with_one_heartbeat() {
+  local dir out status start finish
+  dir=$(make_primary_dir "$TMP_ROOT/park-boundary")
+  : > "$dir/state/task.meta"
+  write_park_boundary_fixture "$dir"
+  start=$(date +%s)
+  out=$(FM_CLAUDE_AUTOARM_PARK_SECONDS=2 run_autoarm "$dir" 2>/dev/null); status=$?
+  finish=$(date +%s)
+  expect_code 2 "$status" "a park that reaches its boundary must hand main an ordinary wake: $out"
+  [ "$(printf '%s\n' "$out" | grep -c '^firstmate watcher wake')" -eq 1 ] \
+    || fail "the boundary must deliver exactly one wake banner: $out"
+  [ "$(printf '%s\n' "$out" | grep -c '^heartbeat$')" -eq 1 ] \
+    || fail "the boundary wake must carry exactly one heartbeat line: $out"
+  assert_not_contains "$out" "FAILED" "a boundary wake must not read as a failure"
+  assert_not_contains "$out" "INTERRUPTED" "a boundary wake must not read as an interruption"
+  [ "$(epoch_outcome "$dir")" = rewake ] || fail "a boundary wake must record outcome=rewake, got: $(epoch_outcome "$dir")"
+  [ ! -e "$dir/state/.claude-autoarm-failure-notified" ] || fail "a boundary wake opened a failure episode"
+  [ "$(wc -l < "$dir/state/arm-ran" | tr -d ' ')" -eq 1 ] || fail "the boundary must close the first park, not a retry"
+  [ "$finish" -ge $((start + 2)) ] || fail "the park ended before its boundary"
+  [ -s "$dir/state/successor-ran" ] || fail "a boundary wake must start a handling successor like any other close"
+  [ ! -e "$dir/state/successor-saw-deadline" ] \
+    || fail "the handling successor started while the spent park deadline was still recorded"
+  [ ! -e "$dir/state/.claude-autoarm-park-deadline" ] || fail "the hook left its park deadline behind"
+  pass "auto-arm: a quiet plain-arm park ends at its boundary with one ordinary heartbeat wake"
+}
+
+# Each claim records its own deadline, counted from its own hook's start, in
+# place of one an earlier claim left; every arm of one hook parks under that
+# same deadline; and the hook leaves none behind. By default the deadline is a
+# sixteenth of the registered timeout before it, the timeout the tracked
+# registrations in .claude/settings.json carry for Stop and StopFailure alike.
+test_each_claim_records_its_own_park_deadline() {
+  local dir out start finish gen deadline event timeout expect
+  dir=$(make_primary_dir "$TMP_ROOT/park-deadline-claim")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" records-deadline-failed
+  printf 'deadline=1 epoch=0\n' > "$dir/state/.claude-autoarm-park-deadline"
+  start=$(date +%s)
+  out=$(FM_CLAUDE_AUTOARM_PARK_SECONDS=600 run_autoarm "$dir" 2>/dev/null)
+  finish=$(date +%s)
+  gen=$(epoch_field "$dir" epoch)
+  [ "$(wc -l < "$dir/state/arm-deadlines" | tr -d ' ')" -eq 2 ] \
+    || fail "both of the hook's arms must have run: $(cat "$dir/state/arm-deadlines")"
+  [ "$(sed -n '1s/^deadline=[0-9]* epoch=\([0-9]*\)$/\1/p' "$dir/state/arm-deadlines")" = "$gen" ] \
+    || fail "the first arm must park under this claim's generation $gen, not an earlier record: $(cat "$dir/state/arm-deadlines")"
+  [ "$(sort -u "$dir/state/arm-deadlines" | wc -l | tr -d ' ')" -eq 1 ] \
+    || fail "a retry must park under the same deadline as the first arm: $(cat "$dir/state/arm-deadlines")"
+  deadline=$(sed -n '1s/^deadline=\([0-9]*\) .*$/\1/p' "$dir/state/arm-deadlines")
+  [ "$deadline" -ge $((start + 600 - 1)) ] && [ "$deadline" -le $((finish + 600)) ] \
+    || fail "the deadline must fall FM_CLAUDE_AUTOARM_PARK_SECONDS after the hook started: $deadline for a hook run $start..$finish"
+  [ ! -e "$dir/state/.claude-autoarm-park-deadline" ] || fail "the hook left its park deadline behind"
+  assert_contains "$out" "auto-arm FAILED" "the fixture's failed arms must still reach the ordinary failure notice"
+
+  for event in Stop StopFailure; do
+    timeout=$(jq -r --arg event "$event" \
+      '[.hooks[$event][]?.hooks[]? | select((.command // "") | contains("fm-claude-stop-autoarm.sh")) | .timeout] | first' \
+      "$ROOT/.claude/settings.json")
+    case "$timeout" in ''|*[!0-9]*) fail "no $event registration timeout in .claude/settings.json: $timeout" ;; esac
+    if [ "$event" = Stop ]; then
+      expect=$timeout
+    else
+      [ "$timeout" = "$expect" ] \
+        || fail "the hook has one timeout, but its Stop and StopFailure registrations carry ${expect}s and ${timeout}s"
+    fi
+  done
+  dir=$(make_primary_dir "$TMP_ROOT/park-deadline-default")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" records-deadline
+  expect=$((expect - expect / 16))
+  start=$(date +%s)
+  run_autoarm "$dir" >/dev/null 2>&1
+  finish=$(date +%s)
+  deadline=$(sed -n '1s/^deadline=\([0-9]*\) .*$/\1/p' "$dir/state/arm-deadlines")
+  [ -n "$deadline" ] && [ "$deadline" -ge $((start + expect - 1)) ] && [ "$deadline" -le $((finish + expect)) ] \
+    || fail "the default deadline must fall a sixteenth of the registered timeout before it, ${expect}s after the start: $(cat "$dir/state/arm-deadlines") for a hook run $start..$finish"
+
+  dir=$(make_primary_dir "$TMP_ROOT/park-deadline-timeout")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" records-deadline
+  start=$(date +%s)
+  FM_CLAUDE_AUTOARM_HOOK_TIMEOUT=1600 FM_CLAUDE_AUTOARM_PARK_SECONDS=1600 run_autoarm "$dir" >/dev/null 2>&1
+  finish=$(date +%s)
+  deadline=$(sed -n '1s/^deadline=\([0-9]*\) .*$/\1/p' "$dir/state/arm-deadlines")
+  [ -n "$deadline" ] && [ "$deadline" -ge $((start + 1500 - 1)) ] && [ "$deadline" -le $((finish + 1500)) ] \
+    || fail "a 1600s hook timeout, with a park length not below it, must put the deadline 1500s after the start: $(cat "$dir/state/arm-deadlines")"
+  pass "auto-arm: each claim records its own park deadline from its hook's start and timeout, and clears it"
+}
+
+# The supervision host keeps its own park boundary: a claim that runs it records
+# no plain-arm deadline and removes one an earlier plain-arm claim left.
+test_host_mode_records_no_park_deadline() {
+  local dir out status
+  dir=$(make_primary_dir "$TMP_ROOT/park-deadline-host")
+  rm -f "$dir/config/supervision-host-off"
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+  write_host_fixture "$dir" boundary
+  printf 'deadline=1 epoch=0\n' > "$dir/state/.claude-autoarm-park-deadline"
+  out=$(run_autoarm "$dir" 2>/dev/null); status=$?
+  expect_code 2 "$status" "the host's cycle boundary must still rewake main"
+  assert_present "$dir/state/host-ran" "the host did not run"
+  assert_contains "$out" "supervision-host: cycle boundary - fixture" "the rewake must carry the host's own boundary line"
+  [ ! -e "$dir/state/host-saw-deadline" ] || fail "the host ran under a plain-arm park deadline"
+  [ ! -e "$dir/state/.claude-autoarm-park-deadline" ] || fail "a host claim left a plain-arm park deadline behind"
+  pass "auto-arm: a claim that runs the supervision host records no plain-arm park deadline"
+}
+
+# A StopFailure firing at the usage limit waits after its arm closed. Its arm
+# parked under a deadline like any other, and the wait that follows runs with
+# none recorded, so a boundary that passes during the wait neither ends it nor
+# leaves a deadline for the handling successor's watcher.
+test_stopfailure_wait_outlasts_a_passed_park_boundary() {
+  local dir start reset gen deadline
+  dir=$(make_primary_dir "$TMP_ROOT/park-deadline-limit-wait")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" records-deadline
+  start=$(date +%s)
+  reset=$((start + 9))
+  limit_record "$reset" > "$dir/transcript.jsonl"
+  FM_CLAUDE_AUTOARM_PARK_SECONDS=1 FM_CLAUDE_STOPFAILURE_LIMIT_RECHECK=1 \
+    start_stopfailure_hook "$dir" rate_limit "$dir/transcript.jsonl"
+  for _ in $(seq 1 100); do
+    [ -e "$dir/state/successor-ran" ] && break
+    sleep 0.05
+  done
+  sleep 2
+  [ ! -e "$dir/hook-rc" ] || fail "the hook did not wait for the usage limit"
+  [ ! -e "$dir/state/.claude-autoarm-park-deadline" ] || fail "a park deadline stayed recorded during the usage-limit wait"
+  await_stopfailure_hook "$dir" 20 || fail "the usage-limit wait did not end after its reset time"
+  expect_code 2 "$(cat "$dir/hook-rc")" "the wake must be delivered once the usage limit resets"
+  [ "$(cat "$dir/hook-done")" -ge "$reset" ] || fail "the passed park boundary ended the usage-limit wait early"
+  assert_contains "$(cat "$dir/hook-out")" "stale: fixture-win actionable" "the wake after the wait must carry the arm's reason"
+  gen=$(epoch_field "$dir" epoch)
+  deadline=$(sed -n '1s/^deadline=\([0-9]*\) epoch=[0-9]*$/\1/p' "$dir/state/arm-deadlines")
+  [ "$(sed -n '1s/^deadline=[0-9]* epoch=\([0-9]*\)$/\1/p' "$dir/state/arm-deadlines")" = "$gen" ] \
+    && [ -n "$deadline" ] && [ "$deadline" -lt "$reset" ] \
+    || fail "the StopFailure firing's arm must park under its own deadline: $(cat "$dir/state/arm-deadlines")"
+  pass "auto-arm: a usage-limit wait runs to its reset past a park boundary, with no deadline recorded"
+}
+
 test_inert_in_child_worktree
 test_inert_without_session_lock
 test_reclaims_stale_session_lock_before_arming
@@ -2742,6 +2945,10 @@ test_dead_owner_claim_is_superseded_on_stopfailure
 test_host_lost_handback_notifies_once_per_episode
 test_host_lost_announced_handback_notifies_once_per_episode
 test_host_crash_is_retried_then_reported
+test_plain_arm_park_ends_at_its_boundary_with_one_heartbeat
+test_each_claim_records_its_own_park_deadline
+test_host_mode_records_no_park_deadline
+test_stopfailure_wait_outlasts_a_passed_park_boundary
 test_arguments_never_arm
 test_fm_lock_status_still_works_with_shared_lib
 test_stands_down_only_on_pi_code_transcript_path

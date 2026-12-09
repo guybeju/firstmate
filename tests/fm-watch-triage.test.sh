@@ -9,8 +9,8 @@
 # advanced, beacon fresh), stopped-crew no-verb wakes surfaced (queue + exit),
 # provably-working stale panes absorbed-then-escalated past the threshold,
 # terminal-looking stale status lines overridden by an active run, the heartbeat
-# backstop fail-safe, and afk coherence (no double-triage while the away-mode
-# daemon owns supervision).
+# backstop fail-safe, the one unabsorbed heartbeat at a Claude park deadline, and
+# afk coherence (no double-triage while the away-mode daemon owns supervision).
 #
 # Declared-wait and pause rechecks live in fm-watch-triage-pause.test.sh;
 # wedge-threshold deferrals live in fm-watch-triage-wedge-defer.test.sh.
@@ -4612,6 +4612,121 @@ test_afk_heartbeat_preserves_idle_accounting() {
   pass "away-mode heartbeat keeps daemon triage and idle backoff accounting"
 }
 
+# --- Claude park boundary: one heartbeat that is not absorbed ----------------
+
+# The Claude Stop hook's claim of generation <gen>, as its epoch ledger records
+# it: <owner-pid> took it, still <outcome> (default arming), under <identity>
+# (default the owner's own). The cases name this suite's own shell as the live
+# owner, so no helper process is started or signalled.
+record_park_claim() {  # <state> <gen> <owner-pid> [outcome] [identity]
+  local state=$1 gen=$2 owner=$3 outcome=${4:-arming} identity=${5:-}
+  [ -n "$identity" ] || identity=$(fm_test_pid_identity "$owner") || return 1
+  printf 'epoch=%s owner_pid=%s outcome=%s updated_at=%s\n%s\n' \
+    "$gen" "$owner" "$outcome" "$(date +%s)" "$identity" > "$state/.claude-autoarm-epoch"
+}
+
+# The park deadline that claim's hook records while its plain arm is parked.
+record_park_deadline() {  # <state> <deadline> <gen>
+  printf 'deadline=%s epoch=%s\n' "$2" "$3" > "$1/.claude-autoarm-park-deadline"
+}
+
+heartbeat_rows() {  # <state>
+  awk -F '\t' '$3 == "heartbeat" && $4 == "heartbeat"' "$1/.wake-queue" 2>/dev/null | wc -l | tr -d ' '
+}
+
+# A quiet cycle whose heartbeat cadence is hours away still closes at the
+# park deadline, with exactly one heartbeat that keeps the no-change accounting
+# and leaves the downtime the hook's rewake is bound to.
+test_park_boundary_closes_a_quiet_cycle_with_one_heartbeat() {
+  local dir state fakebin out pid deadline
+  dir=$(make_case park-boundary); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"
+  deadline=$(( $(date +%s) + 2 ))
+  record_park_claim "$state" 7 "$$" || fail "could not record the park claim"
+  record_park_deadline "$state" "$deadline" 7
+  printf '3\n' > "$state/.heartbeat-streak"
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_for_exit "$pid" 100 || fail "a quiet cycle did not close at its park deadline: $(cat "$out")"
+  [ "$(date +%s)" -ge "$deadline" ] || fail "the cycle closed before its park deadline: $(cat "$out")"
+  [ "$(grep -cFx heartbeat "$out")" -eq 1 ] \
+    || fail "the park boundary must close with exactly one heartbeat line: $(cat "$out")"
+  [ "$(heartbeat_rows "$state")" -eq 1 ] || fail "the park boundary must queue exactly one heartbeat wake"
+  [ "$(cat "$state/.heartbeat-streak")" = 4 ] || fail "the boundary heartbeat must keep the no-change backoff accounting"
+  case "$(cat "$state/.watcher-down" 2>/dev/null)" in
+    pending:downtime:*) ;;
+    *) fail "the boundary close left no pending downtime for the hook's rewake: $(cat "$state/.watcher-down" 2>/dev/null)" ;;
+  esac
+  pass "a due park deadline closes a quiet cycle with one heartbeat, whatever the heartbeat cadence"
+}
+
+# Before its deadline a heartbeat is absorbed as ever. A watcher already
+# running, here a handling successor an earlier hook started, honours the
+# deadline a later claim records.
+test_park_boundary_absorbs_heartbeats_until_a_later_record_comes_due() {
+  local dir state fakebin out pid i
+  dir=$(make_case park-boundary-later); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"
+  record_park_claim "$state" 3 "$$" || fail "could not record the park claim"
+  record_park_deadline "$state" $(( $(date +%s) + 3600 )) 3
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=1 FM_WATCH_HANDLING_SUCCESSOR=1 "$WATCH" > "$out" &
+  pid=$!
+  i=0
+  while [ "$i" -lt 200 ]; do
+    [ "$(cat "$state/.heartbeat-streak" 2>/dev/null || echo 0)" -ge 1 ] && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  kill -0 "$pid" 2>/dev/null || fail "a heartbeat before the park deadline closed the cycle: $(cat "$out")"
+  [ "$(cat "$state/.heartbeat-streak" 2>/dev/null || echo 0)" -ge 1 ] || { reap "$pid"; fail "no heartbeat was absorbed before the park deadline"; }
+  [ ! -s "$out" ] || { reap "$pid"; fail "a heartbeat before the park deadline printed a wake: $(cat "$out")"; }
+  [ ! -s "$state/.wake-queue" ] || { reap "$pid"; fail "a heartbeat before the park deadline queued a wake"; }
+  record_park_claim "$state" 4 "$$" || { reap "$pid"; fail "could not record the later claim"; }
+  record_park_deadline "$state" "$(date +%s)" 4
+  wait_for_exit "$pid" 100 || fail "a running watcher did not honour the deadline a later claim recorded"
+  [ "$(grep -cFx heartbeat "$out")" -eq 1 ] \
+    || fail "the later deadline must close with exactly one heartbeat line: $(cat "$out")"
+  [ "$(heartbeat_rows "$state")" -eq 1 ] || fail "the later deadline must queue exactly one heartbeat wake"
+  case "$(cat "$state/.watcher-down" 2>/dev/null)" in
+    pending:downtime:*) ;;
+    *) fail "a handling successor's boundary close left no pending downtime: $(cat "$state/.watcher-down" 2>/dev/null)" ;;
+  esac
+  pass "heartbeats are absorbed until the park deadline, and a running watcher honours a later claim's deadline"
+}
+
+# A due deadline closes a cycle only while the ledger names its generation
+# arming under the live owner that took the claim: one an earlier claim, a
+# finished hook, a dead owner, or a reused pid left behind closes nothing.
+test_park_boundary_ignores_a_record_no_live_claim_owns() {
+  local dir state fakebin out dead pid now
+  dir=$(make_case park-boundary-stale); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"
+  dead=$(dead_pid)
+  now=$(date +%s)
+  record_park_claim "$state" 5 "$$" || fail "could not record the park claim"
+  record_park_deadline "$state" "$now" 4
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "an earlier claim's deadline closed the cycle: $(cat "$out")"; }
+  record_park_claim "$state" 5 "$$" rewake
+  record_park_deadline "$state" "$now" 5
+  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a finished claim's deadline closed the cycle: $(cat "$out")"; }
+  record_park_claim "$state" 5 "$dead" arming "proc-starttime=1 cmdline-hex=00"
+  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a dead owner's deadline closed the cycle: $(cat "$out")"; }
+  record_park_claim "$state" 5 "$$" arming "proc-starttime=1 cmdline-hex=00"
+  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a deadline recorded under another process's identity closed the cycle: $(cat "$out")"; }
+  [ ! -s "$out" ] || { reap "$pid"; fail "a deadline no live claim owns printed a wake: $(cat "$out")"; }
+  [ "$(heartbeat_rows "$state")" -eq 0 ] || { reap "$pid"; fail "a deadline no live claim owns queued a heartbeat"; }
+  record_park_claim "$state" 5 "$$" || { reap "$pid"; fail "could not record the live claim"; }
+  wait_for_exit "$pid" 100 || fail "the live claim's due deadline did not close the cycle, so the cases above proved nothing"
+  grep -Fx heartbeat "$out" >/dev/null || fail "the live claim's deadline must close with a heartbeat: $(cat "$out")"
+  pass "a park deadline closes a cycle only for the live arming claim that recorded it"
+}
+
 # --- beacon stays fresh while absorbing -------------------------------------
 
 test_beacon_stays_fresh_while_absorbing() {
@@ -5564,6 +5679,9 @@ fm_test_run \
   test_heartbeat_backstop_surfaces_unsurfaced_status \
   test_heartbeat_backstop_surfaces_a_masked_status \
   test_afk_heartbeat_preserves_idle_accounting \
+  test_park_boundary_closes_a_quiet_cycle_with_one_heartbeat \
+  test_park_boundary_absorbs_heartbeats_until_a_later_record_comes_due \
+  test_park_boundary_ignores_a_record_no_live_claim_owns \
   test_beacon_stays_fresh_while_absorbing \
   test_afk_signal_records_heartbeat_endpoint \
   test_afk_present_reverts_watcher_to_one_shot \

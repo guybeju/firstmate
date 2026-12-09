@@ -319,8 +319,9 @@ Before it arms, the next host does two things:
 The host stays parked across every close it handled itself and exits only when main is needed.
 Claude drops the exit 2 of a Stop hook it terminated at the hook timeout ([verification](verification/supervision.md#claude-drops-the-exit-2-of-a-hook-it-timed-out-2026-09-23)).
 Cursor's `stop` hook carries the same tracked 28,800-second registration.
-A plain watcher park rarely lasts that long, because heartbeat closes wake main.
-But a host absorbs its own wakes, so it ends its park itself before that registration.
+A plain watcher park can last that long, because the watcher absorbs no-change heartbeats.
+Claude's Stop hook ends a plain-arm park at its own boundary before then (`bin/fm-claude-stop-autoarm.sh` header, "Park boundary"); a Cursor plain-arm park has no such boundary.
+A host absorbs its own wakes as well, so it ends its park itself before that registration.
 
 ### Setting the boundary
 
