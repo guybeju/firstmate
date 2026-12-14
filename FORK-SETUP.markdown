@@ -49,6 +49,7 @@ fork 的首頁顯示的是 `main`，和上游一樣，但首頁右側 About 的�
 
 macOS 上 `bin/myshape*.sh` 與 `bin/fm-board.sh` 用的是 `PATH` 上第一個 `bash`（腳本第一行是 `#!/usr/bin/env bash`），細節在 handover 第 1 節。
 遠端的 second mate 會跑 `bin/fm-dispatch-plan.sh` 的 `order`、`queues-in` 與 `machine`（主 home 的 `machines` 經 `bin/fm-on.sh` 叫它，第 8 節第 7 點），以及 `bin/fm-board.sh tag` 對佇列副本的檢查（第 8 節第 6 點）；它們照 bash 3.2 與 BSD 工具寫。
+主 home 讀「機器」分頁時也經 `bin/fm-on.sh` 在遠端跑 `bin/fm-fleet-capacity.sh --json`，那邊沒有這支指令時改讀 `bin/fm-capacity.sh --json`；`bin/fm-fleet-capacity.sh` 還沒有在真的 Mac 上跑過。
 `machine` 還沒有在真的 Mac 上跑過（[dispatch-plan 的說明](dispatch-plan/spec/dispatch-plan.markdown)第 11 節「沒有測到的」）；Mac 上沒有 `timeout` 時它自己的時間上限不生效，整次呼叫仍由主 home 那邊的 20 秒切掉。
 在 GitHub 的 macOS 機器上用 `/bin/bash` 3.2 跑過一次（guybeju/myshape 的 <https://github.com/guybeju/myshape/actions/runs/45400618489/attempts/2>）：`fm-board/test/stage-1-tag.sh` 的 18 項全過，`dispatch-plan/test` 有一項 `order` 的測試失敗（`every item the captain says is done waits for a check, and nothing else`）；那次 macOS 上的失敗不修。
 
@@ -72,6 +73,10 @@ firstmate 本身的需求只在上游的文件寫一次，照那裡準備：
 - 遠端 second mate 的機器：只要 `jq`，不需要 `node`（第 8 節）。
 - `quota-axi` 對看板是選用的：主 home 沒有它時，「用量」面板寫「這台機器沒有 quota-axi，看不到 Claude 的用量。」，其他照常（[adapter](fm-board/spec/adapter.markdown) 第 3.1 節）。
   看板只顯示這台機器預設的那一個 Claude 帳號：在 shell 設的 `QUOTA_AXI_CLAUDE_PROFILES` 傳不到看板的 feed，遠端 second mate 那台的帳號也不顯示（[狀態數字](myshape/spec/status-metrics.markdown)「已知的限制」）。
+- 「機器」分頁的讀數來自 `bin/fm-fleet-capacity.sh`，跟著釘住的副本進來，不用另外裝（[adapter](fm-board/spec/adapter.markdown) 第 3.1 節）；它不需要 `flock` 或 `setsid`。
+  選用的、不進 git 的 `config/fleet-capacity-routes` 加上沒有 second mate 的機器，格式寫在那支指令的檔頭；這些機器要用金鑰檔或 ssh config 就能登入，因為看板給程式的環境沒有 `SSH_AUTH_SOCK`，`BatchMode` 也從不詢問。
+  卡上的手機清單來自每台機器自己的 `~/.local/state/fm-host-facts/host-facts.json`，由 Firstmate 以外的程式寫；沒有這個檔的機器就沒有手機清單。
+  這個 fork 的 `bin/fm-capacity.sh --json` 不給 `threads`、最上層的 `wsl`、`lanes.machine` 與磁碟的 `total_gb`，所以卡上沒有 CPU 長條與執行緒數，磁碟長條沒有總量，`wsl` 與 Windows 的記憶體只在 auto 模式才有。
 - `pnpm` 只有在 guybeju/myshape 開發看板時才要；`firefox` 只有跑 first mate 這一側的頁面測試時才要（[這一側的 handover](fm-board/spec/handover.markdown) 第 1 節）。
   裝起來用兩個都不需要。
   主 home 的 `bin/fm-dispatch-plan.sh machines` 拿每台和共用工具清單 [`dispatch-plan/common-tools.tsv`](dispatch-plan/common-tools.tsv) 比（第 6 步）；清單上的 `shellcheck` 只有跑 `bin/fm-lint.sh` 時才要，它的版本照 `bin/fm-lint.sh --required-version`，這一節不另外寫。
@@ -180,6 +185,10 @@ bin/myshape.sh open
 服務在最近 2 分鐘內有人要過看板狀態時照各個 home 的間隔輪詢（[stage-3-data](myshape/spec/stage-3-data.markdown)「輪詢」），頁面在前景時每 5 秒要一次（contracts 第 10 節）。
 沒有人看時改成慢慢讀：每個 home 上一次讀完後 900 秒、遠端的 3600 秒，讓卡的期限照常判斷。
 首頁的頁首有一行「用量」，每一個分頁都看得到（窄的畫面上在底部分頁的正上方），按一下打開「用量」面板：這台機器 Claude 帳號的用量與重置時間（[狀態數字](myshape/spec/status-metrics.markdown)）。
+首頁的「機器」分頁每台機器一張卡：資源與 first mate 放在那台上的 task（[machines](myshape/spec/machines.markdown)）。
+讀數由主 home 的 `bin/fm-board.sh` 在背景讀 `bin/fm-fleet-capacity.sh`，頁面開著時大約每分鐘一次，存在 `state/fm-board/machines.json`；還沒有讀數時分頁寫「還沒讀過各機器的資源；第一次讀取已經開始，稍後就會出現。」。
+一台讀不到時卡上寫「問不到」與原因，留著上一次的數字，分頁鈕帶一個點；剛打開頁面、舊的讀數還沒換新時寫「更新中」。
+這個分頁只給人看；決定派到哪台的仍是 `bin/fm-dispatch-plan.sh machines`（第 6 步），兩者各自讀每台機器。
 然後：
 
 ```
@@ -193,7 +202,7 @@ bin/myshape.sh status
 沒有設定檔時這一行是 `aggregator：沒有接上（沒有 config/myshape-aggregator.json）`：頁面上的動作照常完成，要送出的會等看板接上之後依序送出（排程的通知過了期限的不送，頁面的寫入歷史記成「過期沒送」）；跑 `bin/fm-board.sh bind` 寫好設定檔，再跑一次 `bin/myshape.sh open`（下一次開 session 或下一個 `bin/fm-board.sh tag`、`split` 也會自己寫好，並印一行「看板的 aggregator 設定原本不在，已寫好：firstmate…」）。
 `aggregator：沒有接上（config/myshape-aggregator.json 不能用：是空的，看板不執行任何程式）`：有人在那裡放了空檔，要看板不跑任何程式；要接回去就刪掉它再跑 `bin/fm-board.sh bind` 與 `bin/myshape.sh open`。
 剛打開時 `home main：` 那一行可能是 `還沒讀到`，等一下再看。
-除了頁面上的動作，看板也照自己的排程時鐘送排程的通知（`schedule.upcoming`、`schedule.due`、`schedule.missed`），不用人按：服務在跑時每 30 秒檢查一次，服務啟動時也檢查一次（[contracts](myshape/spec/contracts.markdown) 第 3.9 節）。
+除了頁面上的動作，看板也照自己的排程時鐘送排程的通知（`schedule.upcoming`、`schedule.due`、`schedule.missed`，一場到時間被結束時的 `schedule.untaken` 或 `schedule.timed_out`，排程過了結束日期時的 `schedule.ended`），不用人按：服務在跑時每 30 秒檢查一次，服務啟動時也檢查一次（[contracts](myshape/spec/contracts.markdown) 第 3.9 節）。
 所以服務停過之後再啟動時，還在時段裡的場次照常開、通知寫明晚了多久，時段整個過去了的照排程設定的 `missed` 處理，預設是每個排程送一則 `schedule.missed`。
 看板也替每張卡計時（[lifecycle](myshape/spec/lifecycle.markdown)）：一張卡過了提醒期限還沒有人接手，看板送 first mate 一則提醒（`stall.nudge`）；過了交給使用者的期限，看板把它放到使用者面前，成為「沒人處理的議題」或「沒人接」卡。
 一張卡提醒過某個狀態、離開它不到 2 小時又回到同一個狀態時，算同一段卡住，看板不再送一次提醒（lifecycle 第 1 節）。
@@ -313,6 +322,8 @@ bin/fm-board.sh install-rules
   退回看板有排程的時鐘之前的程式時，時鐘跟著停了，看板不再自己送排程的通知；寫入歷史裡記成 `expired`（過期沒送）的那幾筆，舊版不認得，頁面上顯示原文 `expired`，也不會接著送。
   回到這一版時，時鐘從上一次檢查到的那一刻往後看，每個排程只看最近的那一場：時段整個過去了的照 `missed` 設定處理，預設是每個排程送一則 `schedule.missed`（[contracts](myshape/spec/contracts.markdown) 第 3.9 節）。
   退回看板有延後之前的程式時，舊版不讀 `data/myshape/snoozes.json`，延後的卡回到原來的段落、算進數字；檔案留著，回到新版時還沒到期的又會列在「已延後」。
+  退回排程有結束日期之前的程式時，舊版把結束了的排程讀成暫停，下一次存 `data/myshape/schedules.json` 會丟掉 `until`、`ended_notice`、`end_notice` 與 `keep_runs`；回到這一版時，那個排程還是暫停，這幾個設定回到預設。
+  退回看板有「機器」分頁之前的程式時，`state/fm-board/machines.json` 與 `state/fm-board/machines.lock/` 可以留著，舊版不讀。
 
 ## 8. 有 second mate 時
 
