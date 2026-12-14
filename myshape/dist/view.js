@@ -1,8 +1,10 @@
+import { MAIN_HOME } from "./journal.js";
 import { orNull } from "./files.js";
 import { QUEUES, resolveTopicId } from "./topics.js";
 import { itemTopic } from "./todos.js";
 import { emptyLifecycle, evaluate } from "./lifecycle.js";
 import { TURN_ORDER } from "./lifecycle-settings.js";
+import { machinesView, NO_MACHINES } from "./machines.js";
 import { boardMetrics } from "./metrics.js";
 /** How old a home's last good read may be and still count as current. */
 function staleLimit(home, staleMs) {
@@ -79,6 +81,13 @@ function lightFor(state) {
             return "unknown";
     }
 }
+/** A dated decision's wait as its card says it: until its date, or the date the board could not read. */
+function datedReason(hold) {
+    // The report reader leaves a dated hold's hold_until null exactly when it could not read it.
+    return hold.hold_until === null
+        ? `讀不懂的日期：${String(hold.unreadable)}`
+        : `延到 ${hold.hold_until}`;
+}
 function deferredReason(hold) {
     switch (hold.hold_bucket) {
         case "live":
@@ -86,7 +95,7 @@ function deferredReason(hold) {
         case "aged":
             return "已放超過 14 天";
         case "dated":
-            return `延到 ${hold.hold_until === null ? "之後" : hold.hold_until}`;
+            return datedReason(hold);
         case "blocked":
             return `等 ${hold.unresolved_blocker_ids.join("、")} 完成`;
         case "unknown":
@@ -308,6 +317,7 @@ function holdsOf(home, stale, placer, nowMs) {
                 ...holdTiming(hold, nowMs),
                 hold_until: hold.hold_until,
                 bucket: hold.hold_bucket,
+                unreadable: hold.unreadable === undefined ? null : hold.unreadable,
                 blockers: [...hold.unresolved_blocker_ids],
                 topic: placement.topic,
                 stale,
@@ -563,6 +573,10 @@ function prForSummary(summary, prEvents) {
         ?.findLast((event) => event.ts <= summary.ts);
     return latest === undefined ? null : prOf(latest);
 }
+/** `id` when the view holds that topic, else null. */
+function heldTopic(view, id) {
+    return Object.hasOwn(view.topics, id) ? id : null;
+}
 function topicViews(topics) {
     const views = {};
     for (const [id, topic] of Object.entries(topics.doc.topics)) {
@@ -645,6 +659,7 @@ function baseView(input) {
             id: home.id,
             metrics: home.report === null ? null : home.report.metrics,
         })), input.nowMs),
+        machines: machinesView(NO_MACHINES, () => null),
         summaries: input.summaries
             .map((summary) => ({
             ...summary,
@@ -680,6 +695,7 @@ function baseView(input) {
     });
     view.holds = ranked.toSorted(holdOrder(view)).map((entry) => entry.view);
     view.todos = todoViews(input, view);
+    view.machines = machinesView(input.homes.find((home) => home.id === MAIN_HOME)?.report?.machines ?? NO_MACHINES, (topic) => heldTopic(view, resolveTopicId(input.topics.doc, topic)));
     return view;
 }
 /**

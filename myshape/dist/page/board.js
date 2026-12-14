@@ -1,4 +1,5 @@
 import { takeToken } from "./api.js";
+import { placeCardMenus } from "./card-menu.js";
 import { createController } from "./controller.js";
 import { h, replaceChildren } from "./dom.js";
 import { dropPlace } from "./drop.js";
@@ -10,7 +11,7 @@ import { currentTopic } from "./state.js";
 import { snoozeEnded } from "./snooze.js";
 import { indexAt, listenForTouchDrag } from "./touch.js";
 const POLL_MS = 5000;
-/** How often 用量 is redrawn so its times stay current. */
+/** How often 用量 and 機器 are redrawn so their times and 問不到 stay current. */
 const USAGE_REDRAW_MS = 30_000;
 const TOAST_MS = 6000;
 const app = document.getElementById("app");
@@ -60,6 +61,7 @@ function render() {
     renderedAt = Date.now();
     redraw(app, frame(page, actions));
     sizeMenus(app);
+    placeCardMenus(app, band());
     updateHiddenPanes();
 }
 function toast(text, countdownUntil) {
@@ -244,17 +246,21 @@ function markDrop(card, element, start) {
     element?.closest(".segs button")?.classList.add("drop");
 }
 /**
- * The top of what is fixed at the window's bottom on a phone: the tab bar,
- * and the 用量 line resting on it; else the window's bottom.
+ * The top of what is fixed at the window's bottom: a topic page's message
+ * box; on a phone, the tab bar and the 用量 line resting on it; else the
+ * window's bottom.
  */
 function bottomBar() {
+    const composer = app.querySelector(".composer")?.getBoundingClientRect();
+    if (composer !== undefined)
+        return composer.top;
     const tabs = app.querySelector(".tabs")?.getBoundingClientRect();
     if (tabs === undefined || tabs.bottom < window.innerHeight - 1)
         return window.innerHeight;
     const usage = app.querySelector(".usage-spot")?.getBoundingClientRect();
     return usage !== undefined && usage.bottom >= tabs.top - 1 ? usage.top : tabs.top;
 }
-/** The part of the window between the sticky header and, on a phone, the tab bar at the bottom. */
+/** The part of the window between the sticky header and what is fixed at its bottom (bottomBar). */
 function band() {
     const header = document.querySelector("header")?.getBoundingClientRect().bottom ?? 0;
     return { top: Math.max(0, header), bottom: bottomBar() };
@@ -300,8 +306,20 @@ window.addEventListener("resize", () => {
     window.requestAnimationFrame(() => {
         resizing = false;
         resizeMenus(app);
+        placeCardMenus(app, band());
     });
 });
+let scrolling = false;
+window.addEventListener("scroll", () => {
+    // An open card menu turns up or down as its ☰ nears the window's bottom: once a frame at most.
+    if (scrolling)
+        return;
+    scrolling = true;
+    window.requestAnimationFrame(() => {
+        scrolling = false;
+        placeCardMenus(app, band());
+    });
+}, { passive: true });
 window.setInterval(() => void poll(), POLL_MS);
 window.setInterval(() => {
     // A card put off comes back by the page's clock; the board sends nothing then.
@@ -311,8 +329,12 @@ window.setInterval(() => {
         render();
 }, POLL_MS);
 window.setInterval(() => {
-    // 用量 writes its times relative to now; nothing the board sends changes them.
-    if (document.hidden || currentTopic() !== null || (page.view?.metrics.length ?? 0) === 0)
+    // 用量 and 機器 write their times relative to now, and a machine's reading
+    // turns 問不到 by the page's clock; nothing the board sends changes them.
+    const view = page.view;
+    if (document.hidden || currentTopic() !== null || view === null)
+        return;
+    if (view.metrics.length === 0 && view.machines.machines.length === 0)
         return;
     render();
 }, USAGE_REDRAW_MS);
