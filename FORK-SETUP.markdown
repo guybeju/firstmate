@@ -243,8 +243,8 @@ bin/fm-board.sh install-rules
 規則是 first mate 的，所以安裝的指令與範本（`fm-board/rules/`）都在 first mate 這一側。
 它們在 guybeju/myshape 的 `adapters/firstmate/fm-board/rules/` 寫，跟著釘住的副本進來。
 
-**確認**：輸出有 `captain.md：新增（v19）` 與 `captain-shared.md：新增（v6）`（已經裝過的是 `已更新` 或 `已是最新`）。
-之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v19）；captain-shared.md 和範本相同（v6）`。
+**確認**：輸出有 `captain.md：新增（v20）` 與 `captain-shared.md：新增（v6）`（已經裝過的是 `已更新` 或 `已是最新`）。
+之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v20）；captain-shared.md 和範本相同（v6）`。
 裝完重開主 first mate 的 session：規則在下一次 session 開始或下一次壓縮之後才生效（`install-rules` 自己也會印這一句）。
 重開的 session 的啟動摘要裡會有第 5 步說的那一行；服務一直開著時是 `看板服務：在跑`。
 
@@ -319,6 +319,7 @@ bin/fm-board.sh install-rules
   退回卡回到提醒過的狀態不再提醒之前的程式時，舊版不讀 `data/myshape/lifecycle.json` 裡每張卡的 `left`，下一次存這個檔時把它丟掉；回到新版時，退版之前提醒過的卡在 2 小時內回到那個狀態，可能再提醒一次。
   退回看板送缺摘要的筆記之前的程式時，舊版不讀 `data/myshape/summary-gaps.json`；檔案留著，回到新版時看板照檔裡那一刻找缺的摘要，不重新開始算。
   退回看板有排程之前的程式時，舊版不讀 `data/myshape/schedules.json`，有排程的議題在那裡只是「暫緩」佇列（舊版頁面上叫「待辦」）裡的一般議題，所以什麼都不會丟；檔案留著，回到新版時排程又會出現。
+  退回議題有週期標記（`bin/myshape.sh recurring`）之前的程式時，舊版下一次存 `data/topics.json` 會丟掉每個議題的 `recurring`；有標記的議題留在「暫緩」，舊版把它當成一般的暫緩議題，畫在「暫緩」欄；回到新版時要重跑那些 `recurring`。
   退回看板有排程的時鐘之前的程式時，時鐘跟著停了，看板不再自己送排程的通知；寫入歷史裡記成 `expired`（過期沒送）的那幾筆，舊版不認得，頁面上顯示原文 `expired`，也不會接著送。
   回到這一版時，時鐘從上一次檢查到的那一刻往後看，每個排程只看最近的那一場：時段整個過去了的照 `missed` 設定處理，預設是每個排程送一則 `schedule.missed`（[contracts](myshape/spec/contracts.markdown) 第 3.9 節）。
   退回看板有延後之前的程式時，舊版不讀 `data/myshape/snoozes.json`，延後的卡回到原來的段落、算進數字；檔案留著，回到新版時還沒到期的又會列在「已延後」。
