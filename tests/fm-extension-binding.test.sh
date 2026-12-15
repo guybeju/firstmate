@@ -709,6 +709,9 @@ def guarded_group(signal_name, group):
     if guarded(signal_name, "--group", group) != 0:
         guarded(signal_name, "--members", group)
 
+# Room for a loaded host to notice its expired grace after the last CONT.
+SUSPENDED_STALL_MARGIN_MS = 2000
+
 def run_case(kind):
     case = temporary / ("deadline-" + kind)
     case.mkdir()
@@ -771,6 +774,7 @@ def run_case(kind):
                 # The package waits on these paths after stdin is delivered.
                 command = ["node", str(host), "process-event", "ext-sleep", "source.poll",
                     "--source-id", "sleep-source", "--config-ref", f"active-block|{marker}|{release}", *expected]
+            launched = time.monotonic()
             process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             wait_for(marker.exists)
             if kind == "launch":
@@ -796,6 +800,7 @@ def run_case(kind):
                 if kind != "suspended-stall": release.touch()
                 guarded_group("CONT", group)
                 guarded("CONT", "--identity", host_pid)
+                resumed = time.monotonic()
         output, error = process.communicate(timeout=6)
         if kind in ("stalled", "suspended-stall"):
             assert process.returncode != 0, "a genuinely stalled invocation succeeded"
@@ -807,8 +812,16 @@ def run_case(kind):
                 assert 1000 <= evidence["deadline"]["elapsed_ms"] < 3000, evidence
                 assert evidence["deadline"]["grace_ms"] == 0, evidence
             else:
-                assert 5000 <= evidence["deadline"]["elapsed_ms"] < 8000, evidence
-                assert evidence["deadline"]["grace_ms"] == 1000, evidence
+                # The host's clock runs through its suspension, and the guarded
+                # sends stretch that on a slow machine, so the ceiling follows
+                # the measured suspension plus the one grace.
+                elapsed_ms = evidence["deadline"]["elapsed_ms"]
+                suspended_ms = round((resumed - launched) * 1000)
+                ceiling_ms = suspended_ms + 1000 + SUSPENDED_STALL_MARGIN_MS
+                measured = (f"elapsed_ms={elapsed_ms} floor_ms=5000 ceiling_ms={ceiling_ms} "
+                    f"launch_to_last_cont_ms={suspended_ms}", evidence)
+                assert 5000 <= elapsed_ms < ceiling_ms, measured
+                assert evidence["deadline"]["grace_ms"] == 1000, measured
             assert evidence["deadline"]["overrun_ms"] == evidence["deadline"]["elapsed_ms"] - 1000, evidence
         else:
             assert process.returncode == 0, (kind, process.returncode, output, error)
