@@ -573,28 +573,44 @@ SH
 }
 
 test_marker_publish_failure_retains_recovery_evidence() {
-  local dir home state fakebin first_arm watcher_pid armout
+  local dir home state fakebin first_arm watcher_pid armout real_mv
   dir=$(make_case downtime-marker-publish-failure)
   home="$dir/home"
   state="$dir/state"
   fakebin="$dir/fakebin"
   mkdir -p "$home/data"
+  # The watcher's own poll repairs a malformed marker, so a fault placed in the
+  # marker itself can be gone before the stop. Refuse the publishing rename
+  # instead: with no marker and an empty queue, no poll publishes one.
+  real_mv=$(command -v mv) || fail "no mv to refuse a marker publication with"
+  cat > "$fakebin/mv" <<SH
+#!/bin/sh
+for target do :; done
+case "\$target" in
+  */.watcher-down) [ ! -e "$dir/refuse-marker" ] || exit 1 ;;
+esac
+exec "$real_mv" "\$@"
+SH
+  chmod +x "$fakebin/mv"
 
-  start_rearm_arm "$home" "$state" "$fakebin" "$dir/first-arm.out"
+  start_rearm_arm "$home" "$state" "$fakebin" "$dir/first-arm.out" 2> "$dir/first-arm.err"
   first_arm=$ARM_PID
   is_live_non_zombie "$first_arm" || fail "marker-failure fixture watcher did not stay live"
   watcher_pid=$(cat "$state/.watch.lock/pid" 2>/dev/null || true)
-  mkdir "$state/.watcher-down"
+  touch "$dir/refuse-marker"
   fm_test_signal_try TERM --identity "$watcher_pid" || fail "could not stop marker-failure fixture watcher: $FM_TEST_SIGNAL_VERDICT"
   fm_test_signal_skipped "a failed marker publish keeps its recovery evidence" && return 0
   wait "$first_arm" 2>/dev/null || true
 
   [ "$(cat "$state/.watch.lock/pid" 2>/dev/null || true)" = "$watcher_pid" ] \
-    || fail "marker publication failure discarded stale-lock recovery evidence"
+    || fail "marker publication failure discarded stale-lock recovery evidence: $(cat "$dir/first-arm.err")"
+  # A retained lock alone would also follow a watcher that never cleaned up.
+  grep -F 'could not be persisted; retaining stale lock evidence' "$dir/first-arm.err" >/dev/null \
+    || fail "the stopped watcher never met the refused marker publication: $(cat "$dir/first-arm.err")"
   ! is_live_non_zombie "$watcher_pid" \
     || fail "marker-failure fixture watcher remained live"
 
-  rmdir "$state/.watcher-down"
+  rm -f "$dir/refuse-marker"
   armout="$dir/recovery-arm.out"
   start_rearm_arm "$home" "$state" "$fakebin" "$armout"
   wait_for_exit "$ARM_PID" "$REARM_EXIT_POLLS" || fail "stale-lock recovery did not surface downtime"
