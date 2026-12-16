@@ -477,6 +477,10 @@ test_fixed_cap_output_matches_the_baseline() {
       a=$(PATH="$fakebin:$PATH" FM_HOME="$home" "$base/fm-capacity.sh" "$@" 2>&1; echo "exit=$?")
       b=$(PATH="$fakebin:$PATH" FM_HOME="$home" "$CAPACITY" "$@" 2>&1; echo "exit=$?")
       a=$(printf '%s\n' "$a" | sed -E 's/"generated_epoch": ?[0-9]+/"generated_epoch":0/')
+      if [ "$mode" = --json ]; then
+        # Fields added to the document since the baseline.
+        b=$(printf '%s\n' "${b%exit=*}" | jq 'del(.threads, .pressure.disks[].total_gb)'; echo "exit=${b##*exit=}")
+      fi
       b=$(printf '%s\n' "$b" | sed -E 's/"generated_epoch": ?[0-9]+/"generated_epoch":0/')
       [ "$a" = "$b" ] || fail "fixed-cap $mode output differs from $ref: $(diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") | head -20)"
     done
