@@ -59,6 +59,16 @@ SH
   printf '%s\n' "$fakebin"
 }
 
+# fake_df <fakebin> <total-kb> <avail-kb>: replace the disk probe's one row.
+fake_df() {
+  cat > "$1/df" <<SH
+#!/usr/bin/env bash
+echo "Filesystem 1024-blocks Used Available Capacity Mounted"
+echo "/dev/fake $2 1 $3 1% /"
+SH
+  chmod +x "$1/df"
+}
+
 run_capacity() {  # <home> <fakebin>
   PATH="$2:$BASE_PATH" FM_HOME="$1" "$CAPACITY" 2>&1
 }
@@ -349,6 +359,43 @@ pressure-file %s
   pass "a beat with missing fields keeps its fields aligned and limits fall back to probes"
 }
 
+test_document_threads_and_probe_disk_total() {
+  local home fakebin
+  home=$(make_home threads 0 0)
+  fakebin=$(make_probes "$TMP_ROOT/p-threads" 0.50 60 8 20971520)
+  fake_df "$fakebin" 104857600 20971520
+  assert_equals '[8,"number",[{"label":"home","free_gb":20,"total_gb":100}]]' \
+    "$(capacity_doc "$home" "$fakebin" | jq -c '[.threads, (.threads | type), .pressure.disks]')" \
+    "the document must carry the core count as a number and the df total beside the free space"
+  fake_df "$fakebin" - 20971520
+  assert_equals '[{"label":"home","free_gb":20,"total_gb":null}]' \
+    "$(capacity_doc "$home" "$fakebin" | jq -c '.pressure.disks')" "a df row without a numeric size must keep its free space"
+  fakebin=$(make_probes "$TMP_ROOT/p-threads-none" 0.50 60 "" "")
+  assert_equals '[true,null,[]]' "$(capacity_doc "$home" "$fakebin" | jq -c '[has("threads"), .threads, .pressure.disks]')" \
+    "an unknown core count must be null and a missing df must give no disk row"
+  pass "the document carries the core count and the probed disk total, or null"
+}
+
+test_beat_disk_totals() {
+  local home fakebin doc
+  home=$(make_home beat-totals 0 0)
+  fakebin=$(make_probes "$TMP_ROOT/p-beat-totals" 0.50 60 8 20971520)
+  cat > "$home/beat.json" <<'JSON'
+{"schema":"lookout.beat","schema_version":"1.0","host":"beat-host",
+ "machine":{"disks":[{"label":"full","free_gb":40,"total_gb":900},{"label":"bare","free_gb":500},
+   {"label":"text","free_gb":501,"total_gb":"1000"},{"label":"size-only","total_gb":50}],
+  "pressure":{"level":"ok","why":["busy"]},"beat":{"errors":["psi absent"]}}}
+JSON
+  printf '4\nmin-disk-gb 60\npressure-file %s\n' "$home/beat.json" > "$home/config/lane-capacity"
+  doc=$(capacity_doc "$home" "$fakebin")
+  assert_equals '[["full",40,900],["bare",500,null],["text",501,null],["size-only",null,50]]' \
+    "$(printf '%s\n' "$doc" | jq -c '[.pressure.disks[] | [.label, .free_gb, .total_gb]]')" \
+    "each beat disk row must carry its own numeric total, else null"
+  assert_equals '["disk: full 40 GB free, under 60 GB"]' "$(printf '%s\n' "$doc" | jq -c '.verdict.reasons')" \
+    "min-disk-gb must judge free space only, never a total"
+  pass "beat disk rows carry their own total, and the disk limit still reads free space only"
+}
+
 test_cap_only_memory_rule_unchanged() {
   local home fakebin out
   home=$(make_home cap-only 1 0)
@@ -569,6 +616,8 @@ test_fresh_beat_replaces_probes
 test_late_stale_missing_and_malformed_beats
 test_several_pressure_files
 test_beat_with_missing_fields
+test_document_threads_and_probe_disk_total
+test_beat_disk_totals
 test_cap_only_memory_rule_unchanged
 test_limits_and_admit
 test_fixed_cap_scenarios

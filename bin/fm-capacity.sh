@@ -84,10 +84,13 @@
 #   lanes {count, pr_ready (records with a pr= line), ids},
 #   cap {target (number or null), status ok|none|invalid},
 #   projects (clone directory names under projects/),
+#   threads (the logical cores this system sees, always this host's own probe;
+#     inside WSL the WSL machine's count, not Windows'; null when unknown),
 #   pressure {level ok|warn|critical|unknown, why[], basis beat|probe|none,
 #     beat_age_s, avail_gb, total_gb, runq_per_core (probe basis: load1 over
 #     cores), swap_rate_pps_1m, mem_stall_pct, load1, on_battery,
-#     disks[{label, free_gb}]},
+#     disks[{label, free_gb, total_gb}] (total_gb null when df, or the beat's
+#     own row, gives no number; no limit reads it)},
 #   uptime_s, boot_id, boots[] (boot epochs, last 10: the current boot is
 #     appended when boot_id differs from the previously published document's),
 #   watcher_beat_age_s (age of state/.last-watcher-beat, null when absent),
@@ -494,10 +497,14 @@ else
 fi
 
 disk_free_mb=unknown
-v=$(df -Pk "$FM_HOME" 2>/dev/null | awk 'NR==2{print int($4 / 1024)}')
-is_uint "$v" && disk_free_mb=$v
+disk_total_mb=
+v=$(df -Pk "$FM_HOME" 2>/dev/null | awk 'NR==2{print int($4 / 1024) "\t" ($2 ~ /^[0-9]+$/ ? int($2 / 1024) : "")}')
+is_uint "${v%%	*}" && disk_free_mb=${v%%	*} disk_total_mb=${v#*	}
+# Disk rows, here and from beats: label<TAB>free_gb<TAB>total_gb, either figure
+# empty when unknown.
 probe_disks=
-[ "$disk_free_mb" = unknown ] || probe_disks="home	$(awk -v m="$disk_free_mb" 'BEGIN{printf "%.1f", m / 1024}')
+[ "$disk_free_mb" = unknown ] || probe_disks="home	$(awk -v m="$disk_free_mb" -v t="$disk_total_mb" \
+  'BEGIN{printf "%.1f\t%s", m / 1024, (t == "" ? "" : sprintf("%.1f", t / 1024))}')
 "
 
 # --- pressure ---------------------------------------------------------------
@@ -549,7 +556,7 @@ while IFS= read -r pfile; do
        ] | join("\u001f")),
       ((.machine.pressure.why // [])[] | "why\u001f" + s),
       ((.machine.beat.errors // [])[] | "error\u001f" + s),
-      ((.machine.disks // [])[] | select(type == "object") | "disk\u001f" + ((.label // "disk") | s) + "\u001f" + (.free_gb | n))
+      ((.machine.disks // [])[] | select(type == "object") | "disk\u001f" + ((.label // "disk") | s) + "\u001f" + (.free_gb | n) + "\u001f" + (.total_gb | n))
     else "foreign" end' "$pfile" 2>/dev/null) || parsed=
   case "$parsed" in
     beat*) ;;
@@ -578,7 +585,7 @@ EOF
   errs=
   nerrs=0
   nwhy=0
-  while IFS=$'\x1f' read -r kind a b; do
+  while IFS=$'\x1f' read -r kind a b c; do
     case "$kind" in
       why)
         add_why "$prefix$a" ""
@@ -586,7 +593,7 @@ EOF
         nwhy=$((nwhy + 1))
         ;;
       error) errs="${errs:+$errs; }$a"; nerrs=$((nerrs + 1)) ;;
-      disk) disks="$disks${prefix:+$label }$a	$b
+      disk) disks="$disks${prefix:+$label }$a	$b	$c
 " ;;
     esac
   done <<EOF
@@ -1117,11 +1124,12 @@ if [ "$cap_mode" != auto ] && [ -n "$min_avail_gb" ] && [ -n "$lim_avail" ]; the
   fi
 fi
 if [ "$cap_mode" != auto ] && [ -n "$min_disk_gb" ]; then
+  # The total is cut off first: read collapses tabs, so it would stand in for an empty free figure.
   while IFS='	' read -r dlabel dfree; do
     [ -n "$dfree" ] || continue
     num_lt "$dfree" "$min_disk_gb" && add_constraint disk "disk: $dlabel $dfree GB free, under $min_disk_gb GB"
   done <<EOF
-$lim_disks
+$(printf '%s' "$lim_disks" | cut -f1,2)
 EOF
 fi
 case "$level" in
@@ -1318,7 +1326,7 @@ doc=$(jq -n \
   --arg level "$level" --arg why "$pub_why" --arg basis "$basis" --arg beat_age "$beat_age_s" \
   --arg avail "$avail_gb" --arg total "$total_gb" --arg runq "$runq_per_core" \
   --arg swap "$swap_rate" --arg stall "$mem_stall" --arg load1 "$p_load1" \
-  --arg battery "$on_battery" --arg disks "$disks" \
+  --arg battery "$on_battery" --arg disks "$disks" --arg cores "$cores" \
   --arg uptime "$uptime_s" --arg boot_id "$boot_id" --argjson prev_boots "$prev_boots" \
   --arg new_boot "$new_boot" --argjson kept "$BOOTS_KEPT" --arg watcher_age "$watcher_age" \
   --arg reserve_flag "$reserve_flag" --arg reserve_label "$reserve_label" \
@@ -1332,11 +1340,12 @@ doc=$(jq -n \
    lanes: {count: ($lanes | tonumber), pr_ready: ($pr_ready | tonumber), ids: ($lane_ids | lines)},
    cap: {target: (if $cap_status == "ok" then ($target | tonumber) else null end), status: $cap_status},
    projects: ($projects | lines),
+   threads: (if $cores == "unknown" then null else ($cores | tonumber) end),
    pressure: {level: $level, why: ($why | lines), basis: $basis, beat_age_s: ($beat_age | num),
      avail_gb: ($avail | num), total_gb: ($total | num), runq_per_core: ($runq | num),
      swap_rate_pps_1m: ($swap | num), mem_stall_pct: ($stall | num), load1: ($load1 | num),
      on_battery: (if $battery == "" then null else $battery == "true" end),
-     disks: [$disks | lines[] | split("\t") | {label: .[0], free_gb: (.[1] // "" | num)}]},
+     disks: [$disks | lines[] | split("\t") | {label: .[0], free_gb: (.[1] // "" | num), total_gb: (.[2] // "" | num)}]},
    uptime_s: ($uptime | num), boot_id: (if $boot_id == "" then null else $boot_id end),
    boots: (($prev_boots + (if $new_boot == "" then [] else [$new_boot | tonumber] end)) | .[-$kept:]),
    watcher_beat_age_s: ($watcher_age | num),
