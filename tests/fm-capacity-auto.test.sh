@@ -180,6 +180,25 @@ test_budget_binds_the_scarcest_resource() {
   pass "the auto budget is the smallest of memory, cpu, and disk, each after its floor, and a beat never adds memory"
 }
 
+test_document_threads_and_disk_totals() {
+  local home fakebin p
+  home=$(make_home totals)
+  p="$TMP_ROOT/p-totals"
+  fakebin=$(make_probes "$p")
+  printf 'auto\n' > "$home/config/lane-capacity"
+  assert_equals '[8,[{"label":"home","free_gb":100,"total_gb":953.7}],30]' \
+    "$(json "$home" "$fakebin" '[.threads, .pressure.disks, .budget.by.disk]')" \
+    "auto mode must publish the core count and disk total and still budget on free space"
+  printf '{"schema":"lookout.beat","schema_version":"1.0","host":"b","interval_s":60,"machine":{"pressure":{"level":"ok"},"disks":[{"label":"a","free_gb":7,"total_gb":900},{"label":"b","free_gb":8}]}}\n' > "$home/beat.json"
+  printf 'auto\npressure-file %s\n' "$home/beat.json" > "$home/config/lane-capacity"
+  assert_equals '[[["a",7,900],["b",8,null]],30]' \
+    "$(json "$home" "$fakebin" '[[.pressure.disks[] | [.label, .free_gb, .total_gb]], .budget.by.disk]')" \
+    "beat disk totals must reach the document and leave the disk budget alone"
+  rm -f "$p/v/cores"
+  assert_equals '[true,null]' "$(json "$home" "$fakebin" '[has("threads"), .threads]')" "an unknown core count must be null"
+  pass "the auto document carries the core count and disk totals, and its disk budget reads free space only"
+}
+
 test_ceiling_and_young_lanes() {
   local home fakebin out now
   home=$(make_home young)
@@ -568,8 +587,8 @@ SH
   assert_contains "$(printf '%s\n' "$out" | head -1)" 'free_lanes=2 reason=ok lanes=0 target=none secondmates=0 load1=4.00 cores=16 ' \
     "native Windows must take memory, cores, and the load proxy from the host view"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" "$CAPACITY" --json 2>/dev/null |
-    jq -c '[.vitals.windows, .vitals.wsl, .vitals.host.cores, .vitals.on_ac, .budget.by.memory, .budget.by.cpu, .budget.binding, ([.gates[].name] | index("host-memory"))]')
-  assert_equals '[true,false,16,true,2,9,"memory",null]' "$out" "the host view must be the budget's probe, with no WSL host-memory gate"
+    jq -c '[.threads, .vitals.windows, .vitals.wsl, .vitals.host.cores, .vitals.on_ac, .budget.by.memory, .budget.by.cpu, .budget.binding, ([.gates[].name] | index("host-memory"))]')
+  assert_equals '[16,true,false,16,true,2,9,"memory",null]' "$out" "the host view must be the budget's probe and fill threads, with no WSL host-memory gate"
   printf '#!/usr/bin/env bash\nprintf "8192 33554432 40 25 16 battery\\r\\n"\n' > "$fakebin/powershell.exe"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" "$CAPACITY" 2>&1)
   assert_contains "$out" 'free_lanes=0 reason=battery ' "the host view's power must drive the battery gate"
@@ -739,6 +758,7 @@ test_real_host_auto_smoke() {
 
 test_fixed_mode_is_unchanged
 test_budget_binds_the_scarcest_resource
+test_document_threads_and_disk_totals
 test_ceiling_and_young_lanes
 test_gates_reopen_after_three_publishes
 test_pressure_thermal_and_battery_gates
