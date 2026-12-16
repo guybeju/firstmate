@@ -204,6 +204,7 @@ bin/myshape.sh status
 剛打開時 `home main：` 那一行可能是 `還沒讀到`，等一下再看。
 除了頁面上的動作，看板也照自己的排程時鐘送排程的通知（`schedule.upcoming`、`schedule.due`、`schedule.missed`，一場到時間被結束時的 `schedule.untaken` 或 `schedule.timed_out`，排程過了結束日期時的 `schedule.ended`），不用人按：服務在跑時每 30 秒檢查一次，服務啟動時也檢查一次（[contracts](myshape/spec/contracts.markdown) 第 3.9 節）。
 所以服務停過之後再啟動時，還在時段裡的場次照常開、通知寫明晚了多久，時段整個過去了的照排程設定的 `missed` 處理，預設是每個排程送一則 `schedule.missed`。
+排程有備註（`bin/myshape.sh schedule note`）時，`schedule.upcoming`、`schedule.due` 與 `schedule.missed` 在固定的句子後面帶著那份備註，前面標明它是 agent 寫的參考資料，不是使用者的指示（contracts 第 7.1 節）。
 看板也替每張卡計時（[lifecycle](myshape/spec/lifecycle.markdown)）：一張卡過了提醒期限還沒有人接手，看板送 first mate 一則提醒（`stall.nudge`）；過了交給使用者的期限，看板把它放到使用者面前，成為「沒人處理的議題」或「沒人接」卡。
 一張卡提醒過某個狀態、離開它不到 2 小時又回到同一個狀態時，算同一段卡住，看板不再送一次提醒（lifecycle 第 1 節）。
 這兩種卡和 first mate 的提議關閉排在待決事項後面，全部同時顯示在「等你決定」，看板不藏也不排隊；要少看幾張，用卡的排列與 hashtag 篩選（lifecycle 第 4 節）。有議題的「沒人接」卡上的〔請 first mate 處理〕送 first mate 一則訊息。
@@ -243,8 +244,8 @@ bin/fm-board.sh install-rules
 規則是 first mate 的，所以安裝的指令與範本（`fm-board/rules/`）都在 first mate 這一側。
 它們在 guybeju/myshape 的 `adapters/firstmate/fm-board/rules/` 寫，跟著釘住的副本進來。
 
-**確認**：輸出有 `captain.md：新增（v20）` 與 `captain-shared.md：新增（v6）`（已經裝過的是 `已更新` 或 `已是最新`）。
-之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v20）；captain-shared.md 和範本相同（v6）`。
+**確認**：輸出有 `captain.md：新增（v21）` 與 `captain-shared.md：新增（v6）`（已經裝過的是 `已更新` 或 `已是最新`）。
+之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v21）；captain-shared.md 和範本相同（v6）`。
 裝完重開主 first mate 的 session：規則在下一次 session 開始或下一次壓縮之後才生效（`install-rules` 自己也會印這一句）。
 重開的 session 的啟動摘要裡會有第 5 步說的那一行；服務一直開著時是 `看板服務：在跑`。
 
@@ -324,6 +325,10 @@ bin/fm-board.sh install-rules
   回到這一版時，時鐘從上一次檢查到的那一刻往後看，每個排程只看最近的那一場：時段整個過去了的照 `missed` 設定處理，預設是每個排程送一則 `schedule.missed`（[contracts](myshape/spec/contracts.markdown) 第 3.9 節）。
   退回看板有延後之前的程式時，舊版不讀 `data/myshape/snoozes.json`，延後的卡回到原來的段落、算進數字；檔案留著，回到新版時還沒到期的又會列在「已延後」。
   退回排程有結束日期之前的程式時，舊版把結束了的排程讀成暫停，下一次存 `data/myshape/schedules.json` 會丟掉 `until`、`ended_notice`、`end_notice` 與 `keep_runs`；回到這一版時，那個排程還是暫停，這幾個設定回到預設。
+  退回一場的結果沒有連結、子項目與時長之前的程式時，舊版不顯示它們，下一次存 `data/myshape/schedules.json` 會丟掉每一場的 `link`、`parts` 與 `duration_s`；回到新版時那幾場只剩結果與 note。
+  舊版不認得 `schedule close` 的 `--link` 與 `--parts`，用了是用法錯。
+  退回排程沒有備註之前的程式時，舊版不顯示備註、通知也不帶它，下一次存 `data/myshape/schedules.json` 會丟掉每個排程的備註；要留著就在退版之前用 `bin/myshape.sh list --json` 抄下來，回到新版再用 `bin/myshape.sh schedule note` 寫回去。
+  舊版不認得 `schedule note`，用了是用法錯。
   退回看板有「機器」分頁之前的程式時，`state/fm-board/machines.json` 與 `state/fm-board/machines.lock/` 可以留著，舊版不讀。
 
 ## 8. 有 second mate 時

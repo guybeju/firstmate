@@ -10,6 +10,8 @@
 import * as oversight from "./oversight.js";
 import { isRecord, stringField } from "./files.js";
 import { dayAfterStart, describeRule, formatRule, isLocalDate, isOccurrence, isTimeZone, isoSeconds, localLabel, minGapMinutes, occurrenceAfter, occurrenceKey, parseOccurrenceKey, parseRule, } from "./schedule-time.js";
+import { storedNote } from "./schedule-note.js";
+import { storedLink, storedParts } from "./schedule-result.js";
 import { GOAL_MAX, QUEUE_LABEL, isValidTopicId, oneLine, resolveTopicId } from "./topics.js";
 export const RT_VALUES = ["none", "soft-rt", "hard-rt"];
 export const SERIES_STATES = ["on", "paused", "ended"];
@@ -201,6 +203,7 @@ function parseSeries(raw) {
         created_at: text.created_at,
         ...present(raw, ["checked_through", "ended_notice"]),
         ...untilOf(raw["until"]),
+        ...storedNote(raw["note"]),
     };
 }
 /** A stored end date when it is one; any other value reads as none. */
@@ -223,12 +226,19 @@ function parseRecent(raw) {
     if (text === null)
         return null;
     const count = raw["count"];
+    const duration = raw["duration_s"];
     return {
         ...text,
         ...present(raw, ["note", "closed_at", "notice", "from", "to"]),
+        ...(isWholeCount(duration) ? { duration_s: duration } : {}),
+        ...storedLink(raw["link"]),
+        ...storedParts(raw["parts"]),
         ...noticesOf(raw),
         ...(typeof count === "number" && Number.isInteger(count) ? { count } : {}),
     };
+}
+function isWholeCount(raw) {
+    return typeof raw === "number" && Number.isInteger(raw) && raw >= 0;
 }
 function parseEntries(raw, parse, validId) {
     const entries = {};
@@ -425,7 +435,8 @@ function snapshot(store, id) {
 /**
  * A schedule without what the clock and the captain's look change behind a
  * change's back, its fields always in the same order so two can be compared
- * as text.
+ * as text. The note is left out too: no record quotes it, and writing one does
+ * not stand in the way of undoing an earlier change.
  */
 function comparable(series) {
     return {
@@ -936,6 +947,30 @@ export function setRt(store, env, raw, rt) {
         record("schedule.rt_changed", store, next, id, `排程「${series.title}」的 rt 從 ${series.rt} 改為 ${rt}${suffix(env)}`, topic),
     ]));
 }
+/**
+ * Writes the schedule's note for the next agent, or clears it with null.
+ * Allowed on a locked schedule and free of the hourly cap: it is what the
+ * aggregator knows about the job, not a change to the schedule.
+ */
+export function setNote(store, env, raw, note) {
+    const schedule = scheduleOn(store, env, raw);
+    if ("ok" in schedule)
+        return schedule;
+    const { id, series } = schedule;
+    const topic = topicOf(env, series);
+    if (note === (series.note || null))
+        return unchanged(store, `ok ${topic} 排程${note === null ? "本來就沒有備註" : "的備註沒有變"}`);
+    const next = clone(store);
+    const noted = next.series[id];
+    if (note === null)
+        delete noted.note;
+    else
+        noted.note = note;
+    const done = `的備註已${note === null ? "清掉" : "寫好"}`;
+    return changed(next, `ok ${topic} 排程${done}`, [
+        { kind: "schedule.noted", topic, text: `排程「${series.title}」${done}${suffix(env)}` },
+    ]);
+}
 /** Ends the open occurrence of schedule `id` as skipped, for a reason; nothing when none is open. */
 function closeOpen(next, id, env, why) {
     const open = openOf(next, id);
@@ -1000,8 +1035,18 @@ function endedAs(store, key) {
         .find((recent) => recent.key === key);
     return entry?.outcome ?? null;
 }
+/**
+ * Whole seconds an occurrence ending at `endMs` was open: from its take, or
+ * its opening when never taken, to its end, no later than its closes_by and
+ * never below zero.
+ */
+export function durationOf(occurrence, endMs) {
+    const start = Date.parse(occurrence.taken_at || occurrence.opened_at);
+    const end = Math.min(endMs, Date.parse(occurrence.closes_by));
+    return Math.max(0, Math.floor((end - start) / 1000));
+}
 /** The entry an occurrence leaves in the last ten when it ends; its notices go with it. */
-function endedEntry(key, occurrence, outcome, note, env) {
+function endedEntry(key, occurrence, outcome, note, env, result = {}) {
     const savedNote = note ?? occurrence.note;
     return {
         key,
@@ -1009,6 +1054,8 @@ function endedEntry(key, occurrence, outcome, note, env) {
         by: env.actor.by,
         ...(savedNote === undefined ? {} : { note: savedNote }),
         closed_at: isoSeconds(env.nowMs),
+        duration_s: durationOf(occurrence, env.nowMs),
+        ...structuredClone(result),
         ...(occurrence.notices === undefined ? {} : { notices: { ...occurrence.notices } }),
     };
 }
@@ -1070,8 +1117,12 @@ function takenOccurrence(occurrence, minutes, note, nowMs) {
         closes_by: isoSeconds(at + Math.max(minutes.duration, minutes.maxOpen) * MINUTE_MS),
     };
 }
-/** Ends an open occurrence as done or skipped; the aggregator's report, or the captain's press. */
-export function closeOccurrence(store, env, key, outcome, rawNote) {
+/**
+ * Ends an open occurrence as done or skipped; the aggregator's report, or the
+ * captain's press. `result` is the link and parts already checked where the
+ * request came in (schedule-result.ts); closing an ended one again changes nothing.
+ */
+export function closeOccurrence(store, env, key, outcome, rawNote, result = {}) {
     const note = noteOf(rawNote);
     if (note === null)
         return usage(`--note 要是一行，最多 ${NOTE_MAX} 個字`);
@@ -1083,7 +1134,7 @@ export function closeOccurrence(store, env, key, outcome, rawNote) {
     const { occurrence, series } = open;
     const next = clone(store);
     delete next.occurrences[key];
-    pushRecent(next, occurrence.series, endedEntry(key, occurrence, outcome, note, env));
+    pushRecent(next, occurrence.series, endedEntry(key, occurrence, outcome, note, env, result));
     const words = outcome === "done" ? "結束" : "跳過";
     const said = note === undefined ? "" : `：${note}`;
     const text = `排程「${series.title}」${when(series, Date.parse(occurrence.at))} 那一場${words}${said}`;
@@ -1298,7 +1349,7 @@ export function revertChange(store, env, rid) {
     const { before, after } = undo;
     const { id } = before;
     const next = clone(store);
-    restoreSnapshot(next, before, store.series[id], env);
+    restoreSnapshot(next, before, store, env);
     const name = (before.series ?? after.series)?.title ?? id;
     const topic = before.series ?? after.series;
     const text = `排程「${name}」撤回了 ${env.actor.label} 的改動（${rid}）`;
@@ -1337,9 +1388,15 @@ function changedSince(store, before, after, afterText) {
         return `排程 ${before.id} 刪掉已經超過 ${REVERT_DAYS} 天，不能撤回。`;
     return null;
 }
-/** Puts schedule `before.id` back as `before` says, with its advance skips. */
-function restoreSnapshot(next, before, current, env) {
+/** The note schedule `id` has now, live or deleted: the one an undo keeps. */
+function noteNow(store, id) {
+    const series = store.series[id] || store.removed[id];
+    return series ? storedNote(series.note) : {};
+}
+/** Puts schedule `before.id` of `store` back in `next` as `before` says, with its advance skips. */
+function restoreSnapshot(next, before, store, env) {
     const { id } = before;
+    const current = store.series[id];
     const others = (next.recent[id] ?? []).filter((entry) => !isAdvanceSkip(entry));
     const recent = [...others, ...before.skips.map((entry) => structuredClone(entry))];
     if (recent.length > 0)
@@ -1358,7 +1415,11 @@ function restoreSnapshot(next, before, current, env) {
         return;
     }
     const kept = current === undefined || current.seen === undefined ? {} : { seen: current.seen };
-    const restored = { ...structuredClone(before.series), ...kept };
+    const restored = {
+        ...structuredClone(before.series),
+        ...kept,
+        ...noteNow(store, id),
+    };
     if (current?.checked_through !== undefined)
         restored.checked_through = current.checked_through;
     restartCount(restored, env.nowMs);

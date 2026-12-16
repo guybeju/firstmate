@@ -30,9 +30,11 @@
 #   myshape.sh schedule resume <topic-id>
 #   myshape.sh schedule skip <topic-id>
 #   myshape.sh schedule rt <topic-id> soft-rt|hard-rt|none
+#   myshape.sh schedule note <topic-id> -
+#   myshape.sh schedule note <topic-id> --clear
 #   myshape.sh schedule delete <topic-id>
 #   myshape.sh schedule take <key> [--note <one line>]
-#   myshape.sh schedule close <key> done|skipped [--note <one line>]
+#   myshape.sh schedule close <key> done|skipped [--note <one line>] [--link <url or path>] [--parts <json>]
 #   myshape.sh schedule tick
 #   myshape.sh open | status | stop | restart | reset-token
 #
@@ -174,6 +176,15 @@
 # when anything is sent. --until is the last local date the schedule rings
 # on, in its time zone: today or later, and edit --until none clears it.
 #
+# note keeps what the next agent should know about the schedule's job, read
+# from stdin: free text in as many lines as needed, at most 2000 characters,
+# tabs allowed, trailing white space dropped. It replaces the note before it,
+# and --clear removes it; empty text is refused. The page shows it, list
+# --json carries it, and the coming-up, due and missed notices add it after
+# their own sentence, as it is when the notice is made. Like take and close it
+# is allowed on a locked schedule, and it never counts as a schedule change
+# against the captain's hourly limit.
+#
 # The board's clock checks every 30 seconds while the service runs; tick runs
 # that same check once, now. An occurrence opens at its time less the lead,
 # with a coming-up notice (schedule.upcoming), and is due at its time, with a
@@ -219,8 +230,16 @@
 # of changes an hour, and the occurrences of a schedule it makes or retimes
 # do not ring within the captain's first-ring minutes (60 by default): the
 # reply names the earliest one. take reports that the aggregator took an
-# open occurrence; close reports that it ended, done or skipped. Both are
-# allowed on a locked schedule. The settings, the locks, pausing everything,
+# open occurrence; close reports that it ended, done or skipped. close may
+# also carry the result: --link, one line, a URL or a path (at most 500
+# characters), and --parts, a JSON list of 1 to 20 sub-items (at most 8192
+# bytes), each {"name", "outcome": done|skipped|failed, "note"?, "link"?,
+# "topic"?}, where topic names a live topic the sub-item reports on and the
+# page shows it under that topic too. A malformed one, or an unknown or
+# archived topic, refuses the whole close. The board adds how long the
+# occurrence was open, from its take (or its opening) to its end. Closing an
+# ended occurrence again changes nothing, result included. take and close
+# are allowed on a locked schedule. The settings, the locks, pausing everything,
 # undoing a change and marking a schedule seen are only on the page. These
 # are guard rails against a careless or misled aggregator, not a boundary:
 # the socket does not check who is calling.
@@ -230,7 +249,7 @@
 # and the name, with its rt in brackets. An occurrence past its closes_by has
 # ended, whatever the file still says. list --json keeps one row per topic
 # and adds three fields to each: schedule (null, or its id, rule, tz, state,
-# rt, locked and until), occurrence (null, or the open one's key, at, state,
+# rt, locked, until and note), occurrence (null, or the open one's key, at, state,
 # closes_by, taken_at and note) and recurring (null, or the mark as
 # topics.json stores it: run_by with its kind and id, cadence_text, by, at).
 #
@@ -348,13 +367,19 @@ $(tb_hashtag_topics_jq)"'
     def follow($merged; $hops):
       if $hops > 64 or $merged[.] == null then . else $merged[.] | follow($merged; $hops + 1) end;
     def ended($now): (try (.closes_by | fromdateiso8601) catch 0) <= $now;
+    # A note the board would keep (schedule-note.ts storedNote); any other value is none.
+    def note_or_null:
+      if type == "string" and test("[^[:space:]]") and length <= 2000
+        and (explode | all(. == 9 or . == 10 or (. >= 32 and . < 127)
+          or (. > 159 and . < 8234) or (. > 8238 and . < 8294) or . > 8297))
+      then . else null end;
     def rank: {"hard-rt": 0, "soft-rt": 1} [.] // 2;
     $live[0] as $doc
     | ($kept[0] // {}) as $store
     | [ ($store.series // {}) | to_entries[]
         | {id: .key, topic: (.value.topic | follow($doc.merged // {}; 0)), rule: .value.rule,
            tz: .value.tz, state: .value.state, rt: .value.rt, locked: .value.locked,
-           until: (.value.until // null)} ] as $series
+           until: (.value.until // null), note: (.value.note | note_or_null)} ] as $series
     | [ ($store.occurrences // {}) | to_entries[] | select(.value | ended(now) | not)
         | {key: .key, series: .value.series, at: .value.at, state: .value.state,
            closes_by: .value.closes_by, taken_at: (.value.taken_at // null),
@@ -525,14 +550,14 @@ cmd_todo() {
   esac
 }
 
-SCHEDULE_SUBS="add、edit、pause、resume、skip、rt、delete、take、close、tick"
+SCHEDULE_SUBS="add、edit、pause、resume、skip、rt、note、delete、take、close、tick"
 
 cmd_schedule() {
   local sub=${1:-}
   [ "$#" -gt 0 ] || usage_error "schedule 的用法是 ${SCHEDULE_SUBS} 其中之一"
   shift
   case "$sub" in
-    add | edit | pause | resume | skip | rt | delete | take | close | tick) cmd_service "schedule-$sub" "$@" ;;
+    add | edit | pause | resume | skip | rt | note | delete | take | close | tick) cmd_service "schedule-$sub" "$@" ;;
     *) usage_error "schedule 不認得 ${sub}；可用的是 ${SCHEDULE_SUBS}" ;;
   esac
 }
