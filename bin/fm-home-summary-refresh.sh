@@ -151,7 +151,7 @@ home_summary_refresh_once() {
   HOME_SUMMARY_ERR_TMP=
   if ! jq -e --arg home "$FM_HOME" '
     .schema == "fm-secondmate-home-summary.v1"
-    and .hold_classifier_schema == "fm-captain-hold-buckets.v1"
+    and .hold_classifier_schema == "fm-captain-hold-buckets.v2"
     and .home == $home
     and (.generated | type) == "string"
     and (.generated | length) > 0

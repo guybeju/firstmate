@@ -31,19 +31,15 @@
 #     primitive, whatever kind its row carries.
 #     hold_bucket is the single classification for every captain hold, decided
 #     only from structured fields - state, hold_kind, hold_until,
-#     unresolved_blocker_ids, and the machine-written hold-set timestamp. No
-#     hold reason or body prose is ever matched. The buckets are total and
-#     mutually exclusive, so every captain hold lands in exactly one and none
-#     can fall through: "blocked" when any blocker is unresolved, else "dated"
-#     when hold_until is still in the future, else "aged" when an undated hold
-#     is at least FM_SNAPSHOT_UNDATED_HOLD_AGE_DAYS old (default 14; legacy
-#     unstamped holds fall back to `since`), else "live". A non-captain or Done
-#     row carries null.
+#     unresolved_blocker_ids, and the machine-written hold-set timestamp and
+#     action state. No hold reason or body prose is ever matched. The total,
+#     mutually exclusive buckets and their precedence are documented in
+#     docs/captain-hold-lifecycle.md. A non-captain or Done row carries null.
 #     captain_actionable means "waiting on the captain now" and is exactly
 #     hold_bucket == "live".
 #     hold_age_days is the hold's age when computable, else null.
-#     Aging is a projection safety net only: the durable deferral remains
-#     re-holding with --until.
+#     Aging is a projection safety net only; explicit deferrals are owned by
+#     fm-captain-hold.sh.
 #     Renderers keep every non-live bucket out of the default Captain's Call,
 #     project it as a Charted Next gate stating why, and disclose it in
 #     omitted[]; --all-decisions reveals every captain hold available within the
@@ -290,11 +286,11 @@ The registered secondmate table uses FM_SNAPSHOT_REGISTRY_LINES,
 FM_SNAPSHOT_REGISTRY_BYTES, FM_SNAPSHOT_REGISTRY_RECORDS, and
 FM_SNAPSHOT_REGISTRY_TIMEOUT, with unavailability and truncation disclosed.
 Every captain hold carries hold_bucket, decided only from structured fields and
-never from hold reason or body prose: "blocked", "dated", "aged", or "live".
+never from hold reason or body prose: "blocked", "dated", "deferred", "aged", or "live".
 An undated hold ages once its hold-set timestamp is at least
 FM_SNAPSHOT_UNDATED_HOLD_AGE_DAYS old (default 14; 0 ages every hold with a
 non-negative computed age); legacy holds without a stamp fall back to their
-since date, and re-holding with --until remains the durable deferral.
+since date. Explicit deferrals are owned by fm-captain-hold.sh.
 EOF
 }
 
@@ -553,6 +549,13 @@ backlog_json() (  # [<backlog-path>] - defaults to this home's $BACKLOG
     | .records |= map(
         if (.body_lines | length) > 0 then
           .hold_set = cap(.body_lines[0]; "^Captain hold set:[[:space:]]*(?<v>[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?)$")
+          | .action_state = (if .hold_set == null then null
+              else cap(.body_lines[1] // ""; "^Captain action state: (?<v>defer) (?:-|[0-9]{4}-[0-9]{2}-[0-9]{2})$") end)
+          | .revisit_at = (
+              (if (.body_lines[1] // "" | startswith("Captain revisit digest: ")) then .body_lines[2]
+               else "" end
+               | capture("^Captain revisit at: (?<at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z); held (?<held>.+)$")? // null) as $revisit
+              | if $revisit != null and $revisit.held == .hold_set then $revisit.at else null end)
           | .local_note = (.local_note
               // (if any(.body_lines[];
                     test("^Resolution recorded by fm-(captain|decision)-hold\\.$"))
@@ -581,11 +584,12 @@ backlog_json() (  # [<backlog-path>] - defaults to this home's $BACKLOG
                elif .state == "queued" then "queued"
                else "done" end)
           | .requires_child_metadata = (.current_role == "worker")
-          | .hold_age_days = days_between((.hold_set // .since); $now)
+          | .hold_age_days = days_between((.revisit_at // .hold_set // .since); $now)
           | .hold_bucket =
               (if .hold_kind != "captain" or .hold_reason == null or .state == "done" then null
                elif (.unresolved_blocker_ids | length) > 0 then "blocked"
                elif .hold_until != null and .hold_until > $today then "dated"
+               elif .action_state == "defer" and .hold_until == null then "deferred"
                elif .hold_until == null and .hold_age_days != null
                     and .hold_age_days >= $age_days then "aged"
                else "live" end)
@@ -1136,7 +1140,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
        else "no_active_work" end) as $state
     | {
         schema:"fm-secondmate-home-summary.v1",
-        hold_classifier_schema:"fm-captain-hold-buckets.v1",
+        hold_classifier_schema:"fm-captain-hold-buckets.v2",
         contributions:$contributions[0],
         generated:$generated,
         generated_epoch:$generated_epoch,
@@ -1413,7 +1417,7 @@ prepare_remote_summary_collection() {  # <sampled-row-json-lines>
   cat > "$SNAPSHOT_SUMMARY_FILTER" <<'JQ'
 length == 1 and (.[0] |
   .schema == "fm-secondmate-home-summary.v1"
-  and .hold_classifier_schema == "fm-captain-hold-buckets.v1"
+  and .hold_classifier_schema == "fm-captain-hold-buckets.v2"
   and .home == $home
   and (.generated | type) == "string"
   and (.generated_epoch | type) == "number" and .generated_epoch >= 0 and (.generated_epoch | floor) == .generated_epoch
