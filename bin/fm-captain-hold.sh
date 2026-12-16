@@ -22,7 +22,7 @@
 # Usage:
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
-#     [--on-answer close|release]
+#     [--on-answer close|release] [--option '<option>=close|release|later:<days>d']...
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
 #   fm-captain-hold.sh pending <task-id> --decision-file <path> --mode defer [--until YYYY-MM-DD]
 #   fm-captain-hold.sh revisit <task-id>
@@ -67,6 +67,19 @@
 # `close` is for a task that holds only the decision, `release` for one that
 # still gates unfinished work. Repeating an active hold without the flag keeps
 # the record; a new hold lifecycle without it drops a previous call's record.
+# `--option '<option>=<result>'`, given once for every option the reason's
+# last line offers after the option marker (split on ` | `, the board's own
+# parse; see OPTION_RESULTS_JQ_DEFS),
+# records what picking that option should do, on one
+# `Captain hold option results:` body line holding a JSON array of
+# {"option","result"} in the card's option order. A result is `close`,
+# `release`, or `later:<days>d` (1 to 90 days), meaning a deferral to that many
+# days after the answer. A missing, repeated, or unknown option, a bad result,
+# or a reason with no options is refused before anything is written. The line
+# is only a record: a channel may read it to choose the mode it sends, and
+# `answers` does not read it. Repeating a hold without the flag keeps the
+# record only while the same lifecycle still shows the same options; otherwise
+# it is dropped.
 #
 # `answer` records the captain's exact words and resolves the call in the same
 # act. It requires a non-empty captain decision file of at most 8192 bytes and
@@ -1150,9 +1163,63 @@ verify_entry_durable() {  # <origin-or-empty> <entry>; prints "<id> <how> <origi
   printf '%s %s %s\n' "$id" "$how" "$origin_state"
 }
 
+# The options a hold reason offers, as the board reads them: what follows the
+# last option marker (U+9078 U+9805 U+FF1A) on the reason's last line, split
+# on " | " and trimmed; none unless there are at least two and none is empty.
+# shellcheck disable=SC2016  # jq program text; its $names are jq variables.
+OPTION_RESULTS_JQ_DEFS='
+  def marker: "\u9078\u9805\uff1a";
+  def card_options($reason):
+    ($reason | sub("\\s+$"; "") | split("\n") | last // "" | split(marker)) as $parts
+    | if ($parts | length) < 2 then []
+      else ($parts | last | split(" | ") | map(sub("^\\s+"; "") | sub("\\s+$"; ""))) as $o
+        | if ($o | length) >= 2 and all($o[]; . != "") then $o else [] end
+      end;
+'
+
+# Print the `Captain hold option results:` value for --option arguments, or
+# fail naming the first problem.
+option_results_record() {  # <reason> <option=result>...
+  local reason=$1 out
+  shift
+  out=$(jq -nr --arg reason "$reason" "$OPTION_RESULTS_JQ_DEFS"'
+    card_options($reason) as $opts
+    | [$ARGS.positional[] | (capture("^(?<option>.+)=(?<result>[^=]*)$") // {bad: .})] as $given
+    | if ($opts | length) == 0 then
+        "!--option needs options on the card: end the reason with a line " + marker + "A | B"
+      elif any($given[]; has("bad")) then
+        "!--option must be <option>=<result>: " + ($given | map(select(has("bad")))[0].bad)
+      elif any($given[]; .result | test("^(close|release|later:([1-9]|[1-8][0-9]|90)d)$") | not) then
+        "!--option result must be close, release or later:<1-90>d: "
+          + ($given | map(select(.result | test("^(close|release|later:([1-9]|[1-8][0-9]|90)d)$") | not))[0] | .option + "=" + .result)
+      elif any($given[]; .option as $o | $opts | index([$o]) | not) then
+        "!--option names no option on the card (" + marker + ($opts | join(" | ")) + "): "
+          + ($given | map(select(.option as $o | $opts | index([$o]) | not))[0].option)
+      elif ($given | map(.option) | unique | length) != ($given | length) then
+        "!--option gives one option twice"
+      elif ($given | length) != ($opts | length) then
+        "!--option needs a result for every option on the card (" + marker + ($opts | join(" | ")) + ")"
+      else
+        [$opts[] as $o | $given[] | select(.option == $o)] | tojson
+      end' --args "$@") || fail "could not read the --option results"
+  case "$out" in
+    '!'*) fail "${out#!}" ;;
+  esac
+  printf '%s\n' "$out"
+}
+
+# True when a recorded option-results value covers exactly the options this
+# reason offers, in the same order.
+option_results_fit() {  # <recorded-value> <reason>
+  jq -en --arg recorded "$1" --arg reason "$2" "$OPTION_RESULTS_JQ_DEFS"'
+    (try ($recorded | fromjson | map(.option)) catch null) == card_options($reason)' >/dev/null
+}
+
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on_answer='' show state existing_title body='' hold_kind hold_set occurrence
   local existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0
+  local option_results='' recorded_options=''
+  local -a option_args=()
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1163,6 +1230,7 @@ command_hold() {
       --origin) shift; origin=${1:-} ;;
       --until) shift; until=${1:-} ;;
       --on-answer) shift; on_answer=${1:-} ;;
+      --option) shift; option_args+=("${1:-}") ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -1173,6 +1241,9 @@ command_hold() {
     *) fail "--on-answer must be close or release: $on_answer" ;;
   esac
   [ -n "$reason" ] || fail "reason must not be empty"
+  if [ "${#option_args[@]}" -gt 0 ]; then
+    option_results=$(option_results_record "$reason" "${option_args[@]}") || exit $?
+  fi
   # bin/fm-hold-reason-lib.sh owns the storage constraint and reversible encoding.
   stored_reason=$(fm_hold_reason_encode "$reason") || fail "could not encode the hold reason"
   if [ -n "$origin" ]; then
@@ -1271,6 +1342,17 @@ command_hold() {
   if [ -n "$on_answer" ] || { [ "$preserve_hold_set" = 0 ] \
     && show_field_value "$show" body | grep -q '^Captain hold on answer: '; }; then
     write_hold_line "$id" "$(show_field "$show" body)" 'on answer' "$on_answer" || exit $?
+    task_show_or_fail "$id" "task $id disappeared while recording its answer outcome"
+  fi
+  if [ -n "$option_results" ]; then
+    write_hold_line "$id" "$(show_field "$show" body)" 'option results' "$option_results" || exit $?
+  else
+    recorded_options=$(show_field_value "$show" body \
+      | sed -n 's/^Captain hold option results: //p' | head -1)
+    if [ -n "$recorded_options" ] && { [ "$preserve_hold_set" = 0 ] \
+      || ! option_results_fit "$recorded_options" "$reason"; }; then
+      write_hold_line "$id" "$(show_field "$show" body)" 'option results' '' || exit $?
+    fi
   fi
   printf '%s\n' "$id"
 }
