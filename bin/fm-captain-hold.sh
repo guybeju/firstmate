@@ -22,8 +22,10 @@
 # Usage:
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
-#     [--on-answer close|release]
+#     [--on-answer close|release] [--option '<option>=close|release|later:<days>d']...
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
+#   fm-captain-hold.sh pending <task-id> --decision-file <path> --mode defer [--until YYYY-MM-DD]
+#   fm-captain-hold.sh revisit <task-id>
 #   fm-captain-hold.sh pr-policy <task-id> <PR-url> <merged|closed|terminal> <close|release>
 #   fm-captain-hold.sh settle-pr <task-id> <PR-url>
 #   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance>   (keyed answers on stdin)
@@ -65,6 +67,19 @@
 # `close` is for a task that holds only the decision, `release` for one that
 # still gates unfinished work. Repeating an active hold without the flag keeps
 # the record; a new hold lifecycle without it drops a previous call's record.
+# `--option '<option>=<result>'`, given once for every option the reason's
+# last line offers after the option marker (split on ` | `, the board's own
+# parse; see OPTION_RESULTS_JQ_DEFS),
+# records what picking that option should do, on one
+# `Captain hold option results:` body line holding a JSON array of
+# {"option","result"} in the card's option order. A result is `close`,
+# `release`, or `later:<days>d` (1 to 90 days), meaning a deferral to that many
+# days after the answer. A missing, repeated, or unknown option, a bad result,
+# or a reason with no options is refused before anything is written. The line
+# is only a record: a channel may read it to choose the mode it sends, and
+# `answers` does not read it. Repeating a hold without the flag keeps the
+# record only while the same lifecycle still shows the same options; otherwise
+# it is dropped.
 #
 # `answer` records the captain's exact words and resolves the call in the same
 # act. It requires a non-empty captain decision file of at most 8192 bytes and
@@ -98,7 +113,10 @@
 # identically no matter which channel the answer arrived on. The key IS the
 # task id - no identity arithmetic. The optional fourth field selects the close:
 # empty or `done` completes the task, `release` lifts the hold so held work
-# resumes; anything else is skipped. A `release` line while the away-posture
+# resumes, and `defer` records the answer without closing; anything else is
+# skipped. A fifth field supplies a deferral date; an absent date stays deferred
+# until `revisit`. A literal `later` from a channel that sends no mode, `done`,
+# or `release` is an undated deferral. A `release` line while the away-posture
 # record exists is reported as `refused:` under the same attended-only rule as
 # `answer --release` and feeds nothing. A key that names no task, a task that is
 # not held for the captain, or a task already closed is reported as `skipped:`
@@ -1145,9 +1163,63 @@ verify_entry_durable() {  # <origin-or-empty> <entry>; prints "<id> <how> <origi
   printf '%s %s %s\n' "$id" "$how" "$origin_state"
 }
 
+# The options a hold reason offers, as the board reads them: what follows the
+# last option marker (U+9078 U+9805 U+FF1A) on the reason's last line, split
+# on " | " and trimmed; none unless there are at least two and none is empty.
+# shellcheck disable=SC2016  # jq program text; its $names are jq variables.
+OPTION_RESULTS_JQ_DEFS='
+  def marker: "\u9078\u9805\uff1a";
+  def card_options($reason):
+    ($reason | sub("\\s+$"; "") | split("\n") | last // "" | split(marker)) as $parts
+    | if ($parts | length) < 2 then []
+      else ($parts | last | split(" | ") | map(sub("^\\s+"; "") | sub("\\s+$"; ""))) as $o
+        | if ($o | length) >= 2 and all($o[]; . != "") then $o else [] end
+      end;
+'
+
+# Print the `Captain hold option results:` value for --option arguments, or
+# fail naming the first problem.
+option_results_record() {  # <reason> <option=result>...
+  local reason=$1 out
+  shift
+  out=$(jq -nr --arg reason "$reason" "$OPTION_RESULTS_JQ_DEFS"'
+    card_options($reason) as $opts
+    | [$ARGS.positional[] | (capture("^(?<option>.+)=(?<result>[^=]*)$") // {bad: .})] as $given
+    | if ($opts | length) == 0 then
+        "!--option needs options on the card: end the reason with a line " + marker + "A | B"
+      elif any($given[]; has("bad")) then
+        "!--option must be <option>=<result>: " + ($given | map(select(has("bad")))[0].bad)
+      elif any($given[]; .result | test("^(close|release|later:([1-9]|[1-8][0-9]|90)d)$") | not) then
+        "!--option result must be close, release or later:<1-90>d: "
+          + ($given | map(select(.result | test("^(close|release|later:([1-9]|[1-8][0-9]|90)d)$") | not))[0] | .option + "=" + .result)
+      elif any($given[]; .option as $o | $opts | index([$o]) | not) then
+        "!--option names no option on the card (" + marker + ($opts | join(" | ")) + "): "
+          + ($given | map(select(.option as $o | $opts | index([$o]) | not))[0].option)
+      elif ($given | map(.option) | unique | length) != ($given | length) then
+        "!--option gives one option twice"
+      elif ($given | length) != ($opts | length) then
+        "!--option needs a result for every option on the card (" + marker + ($opts | join(" | ")) + ")"
+      else
+        [$opts[] as $o | $given[] | select(.option == $o)] | tojson
+      end' --args "$@") || fail "could not read the --option results"
+  case "$out" in
+    '!'*) fail "${out#!}" ;;
+  esac
+  printf '%s\n' "$out"
+}
+
+# True when a recorded option-results value covers exactly the options this
+# reason offers, in the same order.
+option_results_fit() {  # <recorded-value> <reason>
+  jq -en --arg recorded "$1" --arg reason "$2" "$OPTION_RESULTS_JQ_DEFS"'
+    (try ($recorded | fromjson | map(.option)) catch null) == card_options($reason)' >/dev/null
+}
+
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on_answer='' show state existing_title body='' hold_kind hold_set occurrence
   local existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0
+  local option_results='' recorded_options=''
+  local -a option_args=()
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1158,6 +1230,7 @@ command_hold() {
       --origin) shift; origin=${1:-} ;;
       --until) shift; until=${1:-} ;;
       --on-answer) shift; on_answer=${1:-} ;;
+      --option) shift; option_args+=("${1:-}") ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -1168,6 +1241,9 @@ command_hold() {
     *) fail "--on-answer must be close or release: $on_answer" ;;
   esac
   [ -n "$reason" ] || fail "reason must not be empty"
+  if [ "${#option_args[@]}" -gt 0 ]; then
+    option_results=$(option_results_record "$reason" "${option_args[@]}") || exit $?
+  fi
   # bin/fm-hold-reason-lib.sh owns the storage constraint and reversible encoding.
   stored_reason=$(fm_hold_reason_encode "$reason") || fail "could not encode the hold reason"
   if [ -n "$origin" ]; then
@@ -1266,6 +1342,17 @@ command_hold() {
   if [ -n "$on_answer" ] || { [ "$preserve_hold_set" = 0 ] \
     && show_field_value "$show" body | grep -q '^Captain hold on answer: '; }; then
     write_hold_line "$id" "$(show_field "$show" body)" 'on answer' "$on_answer" || exit $?
+    task_show_or_fail "$id" "task $id disappeared while recording its answer outcome"
+  fi
+  if [ -n "$option_results" ]; then
+    write_hold_line "$id" "$(show_field "$show" body)" 'option results' "$option_results" || exit $?
+  else
+    recorded_options=$(show_field_value "$show" body \
+      | sed -n 's/^Captain hold option results: //p' | head -1)
+    if [ -n "$recorded_options" ] && { [ "$preserve_hold_set" = 0 ] \
+      || ! option_results_fit "$recorded_options" "$reason"; }; then
+      write_hold_line "$id" "$(show_field "$show" body)" 'option results' '' || exit $?
+    fi
   fi
   printf '%s\n' "$id"
 }
@@ -1500,6 +1587,101 @@ command_answer() {
 
 # --- the one keyed-answer intake, and the source bindings that feed it --------
 
+command_pending() {
+  local id=${1:-} file='' mode='' until='' show body stamp marker tmp reason old encoded
+  [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --decision-file) shift; file=${1:-} ;;
+      --mode) shift; mode=${1:-} ;;
+      --until) shift; until=${1:-} ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+  validate_slug task-id "$id"
+  [ "$mode" = defer ] || fail 'invalid pending mode'
+  if [ -n "$until" ]; then
+    case "$until" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) : ;; *) fail 'invalid deferral date' ;; esac
+    jq -en --arg date "$until" 'try ((($date + "T00:00:00Z") | fromdateiso8601 | strftime("%Y-%m-%d")) == $date) catch false' >/dev/null \
+      || fail 'invalid deferral date'
+  fi
+  load_decision "$file"
+  acquire_task_control_lock "$id"
+  require_tasks_axi
+  task_show_or_fail "$id" "task $id is absent"
+  [ "$(show_field "$show" state)" != "done" ] || fail "task $id is closed"
+  [ "$(show_field_value "$show" hold_kind)" = captain ] || fail "task $id is not held for the captain"
+  body=$(decode_shown_value "$(show_field "$show" body)")
+  stamp=$(body_hold_set_timestamp "$body")
+  [ -n "$stamp" ] || fail "task $id has no hold timestamp"
+  marker="Captain response digest: $DECISION_DIGEST $mode ${until:--}"
+  old=$(printf '%s\n' "$body" | grep -F 'Captain response digest: ' | head -1 || true)
+  if printf '%s\n' "$body" | grep -Fx "$marker" >/dev/null; then
+    [ "$old" = "$marker" ] || return 0
+    [ "$(printf '%s\n' "$body" | sed -n '2p')" = "Captain action state: $mode ${until:--}" ] || return 0
+  else
+    body=$(printf '%s\n' "$body" | awk 'NR == 2 && /^Captain action state: / { next } { print }')
+    body=${body#"Captain hold set: $stamp"}
+    encoded=$(printf '%s' "$DECISION_TEXT" | jq -Rs .) || fail 'cannot encode response'
+    tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-pending.XXXXXX") || fail 'cannot stage response'
+    printf 'Captain hold set: %s\nCaptain action state: %s %s\n%s\nCaptain response JSON: %s\n%s\n' \
+      "$stamp" "$mode" "${until:--}" "$marker" "$encoded" "$body" > "$tmp"
+    if ! tasks_axi update "$id" --body-file "$tmp" --archive-body >/dev/null; then
+      rm -f -- "$tmp"
+      fail "cannot record response for $id"
+    fi
+    rm -f -- "$tmp"
+  fi
+  reason=$(show_field_value "$show" hold_reason)
+  if [ -n "$until" ]; then
+    tasks_axi hold "$id" --reason "$reason" --kind captain --until "$until" >/dev/null || fail "cannot defer $id"
+  else
+    tasks_axi hold "$id" --reason "$reason" --kind captain >/dev/null || fail "cannot update hold $id"
+  fi
+  printf 'recorded: %s\n' "$id"
+}
+
+command_revisit() {
+  local id=${1:-} show body reason tmp current digest revisit_marker stamp now
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  validate_slug task-id "$id"
+  acquire_task_control_lock "$id"
+  require_tasks_axi
+  task_show_or_fail "$id" "task $id is absent"
+  [ "$(show_field "$show" state)" != "done" ] || fail "task $id is closed"
+  [ "$(show_field_value "$show" hold_kind)" = captain ] || fail "task $id is not held"
+  body=$(decode_shown_value "$(show_field "$show" body)")
+  stamp=$(body_hold_set_timestamp "$body")
+  [ -n "$stamp" ] || fail "task $id has no hold timestamp"
+  current=$(printf '%s\n' "$body" | sed -n '2p')
+  digest=$(printf '%s\n' "$body" | sed -n 's/^Captain response digest: //p' | head -1)
+  revisit_marker="Captain revisit digest: $digest"
+  case "$current" in
+    'Captain action state: defer '*) : ;;
+    *)
+      if [ -n "$digest" ] && printf '%s\n' "$body" | grep -Fx "$revisit_marker" >/dev/null; then
+        printf 'revisited: %s\n' "$id"
+        return 0
+      fi
+      fail "task $id is not deferred"
+      ;;
+  esac
+  reason=$(show_field_value "$show" hold_reason)
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  tasks_axi hold "$id" --reason "$reason" --kind captain >/dev/null || fail "cannot revisit $id"
+  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-revisit.XXXXXX") || fail 'cannot stage revisit'
+  printf '%s\n' "$body" | awk -v marker="$revisit_marker" -v now="$now" -v stamp="$stamp" \
+    'NR == 2 { print marker; print "Captain revisit at: " now "; held " stamp; next } { print }' > "$tmp"
+  if ! tasks_axi update "$id" --body-file "$tmp" --archive-body >/dev/null; then
+    rm -f -- "$tmp"
+    fail "cannot record revisit for $id"
+  fi
+  rm -f -- "$tmp"
+  printf 'revisited: %s\n' "$id"
+}
+
 BINDING_DIR="$STATE/decision-bindings"
 BINDING_SCHEMA=fm-decision-binding.v1
 
@@ -1594,8 +1776,8 @@ sanitize_reconcile_provenance() {
 }
 
 command_answers() {
-  local origin='' source='' row rest key answer label mode id show state hold_kind body digest legacy_digest legacy_key
-  local recorded_digest recorded_mode occurrence tmp err closed=0 skipped=0 reason release_flag tab=$'\t'
+  local origin='' source='' row rest key answer label mode until id show state hold_kind body digest legacy_digest legacy_key
+  local recorded_digest recorded_mode occurrence tmp err closed=0 recorded=0 skipped=0 reason release_flag tab=$'\t'
   local resolve_rc
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1625,13 +1807,23 @@ command_answers() {
     answer=${rest%%"$tab"*}
     case "$rest" in *"$tab"*) rest=${rest#*"$tab"} ;; *) rest='' ;; esac
     label=${rest%%"$tab"*}
-    case "$rest" in *"$tab"*) mode=${rest#*"$tab"} ;; *) mode='' ;; esac
+    case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; mode=${rest%%"$tab"*} ;; *) rest=''; mode='' ;; esac
+    case "$rest" in *"$tab"*) until=${rest#*"$tab"} ;; *) until='' ;; esac
     [ -n "${key:-}" ] || continue
     case "$key" in *[!A-Za-z0-9._-]*) continue ;; esac
     [ "${#key}" -le 128 ] || continue
     answer=$(sanitize_field "${answer:-}")
     [ -n "$answer" ] || continue
     label=$(sanitize_field "${label:-}")
+    # A channel that sends no mode, done, or release cannot say defer, so a
+    # literal "later" from it must not become a close.
+    case "$answer" in
+      [Ll][Aa][Tt][Ee][Rr])
+        case "$mode" in
+          ''|done|release) mode=defer ;;
+        esac
+        ;;
+    esac
     if [ "$answer" = "$RECONCILE_VALUE" ]; then
       printf 'refused: %s (reconcile requests require a bound captured source)\n' "$key"
       skipped=$((skipped + 1))
@@ -1641,12 +1833,18 @@ command_answers() {
     case "${mode:-}" in
       ''|done) : ;;
       release) release_flag=--release ;;
+      defer) : ;;
       *)
         printf 'skipped: %s (unknown close mode %s)\n' "$key" "$(sanitize_field "$mode")"
         skipped=$((skipped + 1))
         continue
         ;;
     esac
+    if [ -n "$until" ] && [ "$mode" != defer ]; then
+      printf 'skipped: %s (date requires defer mode)\n' "$key"
+      skipped=$((skipped + 1))
+      continue
+    fi
     if [ "$release_flag" = --release ] && ! release_attended; then
       printf 'refused: %s (%s)\n' "$key" "$RELEASE_AWAY_REASON"
       skipped=$((skipped + 1))
@@ -1694,6 +1892,12 @@ command_answers() {
     body=$(show_field "$show" body)
     recorded_digest=$(recorded_decision_digest "$body" || true)
     recorded_mode=$(recorded_resolution_mode "$body" || true)
+    if [ "$state" = "done" ] && [ "$mode" = defer ] \
+      && decode_shown_value "$body" | grep -Fx "Captain response digest: $digest $mode ${until:--}" >/dev/null; then
+      printf 'recorded: %s\n' "$id"
+      recorded=$((recorded + 1))
+      continue
+    fi
     if body_has_resolution_record "$body" \
       && { [ "$recorded_digest" = "$digest" ] \
         || { case "$body" in *"Resolution recorded by fm-decision-hold."*) true ;; *) false ;; esac \
@@ -1723,6 +1927,17 @@ command_answers() {
       skipped=$((skipped + 1))
       continue
     fi
+    if [ "$mode" = defer ]; then
+      if "$0" pending "$id" --decision-file "$tmp" --mode "$mode" --until "$until" </dev/null >/dev/null 2>"$err"; then
+        printf 'recorded: %s\n' "$id"
+        recorded=$((recorded + 1))
+      else
+        reason=$(tr -d '\n' < "$err" | sed 's/^fm-captain-hold: //')
+        printf 'skipped: %s (%s)\n' "$id" "$reason"
+        skipped=$((skipped + 1))
+      fi
+      continue
+    fi
     # shellcheck disable=SC2086  # release_flag is empty or a single literal flag.
     if "$0" answer "$id" --decision-file "$tmp" $release_flag </dev/null >/dev/null 2>"$err"; then
       # A parent-channel delivery problem is reported on stderr by the answer
@@ -1737,7 +1952,11 @@ command_answers() {
     fi
   done
   rm -f -- "$tmp" "$err"
-  printf 'answers: closed=%s skipped=%s\n' "$closed" "$skipped"
+  if [ "$recorded" -gt 0 ]; then
+    printf 'answers: closed=%s recorded=%s skipped=%s\n' "$closed" "$recorded" "$skipped"
+  else
+    printf 'answers: closed=%s skipped=%s\n' "$closed" "$skipped"
+  fi
   [ "$skipped" -eq 0 ]
 }
 
@@ -2458,6 +2677,8 @@ case "${1:-}" in
   hold) shift; command_hold "$@" ;;
   answer) shift; command_answer "$@" ;;
   answers) shift; command_answers "$@" ;;
+  pending) shift; command_pending "$@" ;;
+  revisit) shift; command_revisit "$@" ;;
   reconcile-requests) shift; command_reconcile_requests "$@" ;;
   bind) shift; command_bind "$@" ;;
   unbind) shift; command_unbind "$@" ;;
