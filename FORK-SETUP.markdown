@@ -76,7 +76,9 @@ firstmate 本身的需求只在上游的文件寫一次，照那裡準備：
 - 「機器」分頁的讀數來自 `bin/fm-fleet-capacity.sh`，跟著釘住的副本進來，不用另外裝（[adapter](fm-board/spec/adapter.markdown) 第 3.1 節）；它不需要 `flock` 或 `setsid`。
   選用的、不進 git 的 `config/fleet-capacity-routes` 加上沒有 second mate 的機器，格式寫在那支指令的檔頭；這些機器要用金鑰檔或 ssh config 就能登入，因為看板給程式的環境沒有 `SSH_AUTH_SOCK`，`BatchMode` 也從不詢問。
   卡上的手機清單來自每台機器自己的 `~/.local/state/fm-host-facts/host-facts.json`，由 Firstmate 以外的程式寫；沒有這個檔的機器就沒有手機清單。
-  這個 fork 的 `bin/fm-capacity.sh --json` 不給 `threads`、最上層的 `wsl`、`lanes.machine` 與磁碟的 `total_gb`，所以卡上沒有 CPU 長條與執行緒數，磁碟長條沒有總量，`wsl` 與 Windows 的記憶體只在 auto 模式才有。
+  這個 fork 的 `bin/fm-capacity.sh --json` 給 `threads`（這個系統看到的執行緒數）與磁碟的 `total_gb`，所以卡上有 CPU 長條與執行緒數，磁碟一行有總量與長條；讀不到負載或執行緒數時沒有 CPU 長條，讀不到磁碟總量時那一行只有剩多少。
+  它不給最上層的 `wsl` 與 `lanes.machine`，看板這一側改用 auto 模式才有的 `vitals.wsl` 與 `budget.machine_lanes`：不是 auto 模式時，在 WSL 裡的機器記憶體一行不標「只有 WSL 這一邊」，「這台共 N 件」只數列得出來的工作。
+  Windows 的記憶體也只有 auto 模式才讀得到（`vitals.host`），卡上不顯示它。
 - `pnpm` 只有在 guybeju/myshape 開發看板時才要；`firefox` 只有跑 first mate 這一側的頁面測試時才要（[這一側的 handover](fm-board/spec/handover.markdown) 第 1 節）。
   裝起來用兩個都不需要。
   主 home 的 `bin/fm-dispatch-plan.sh machines` 拿每台和共用工具清單 [`dispatch-plan/common-tools.tsv`](dispatch-plan/common-tools.tsv) 比（第 6 步）；清單上的 `shellcheck` 只有跑 `bin/fm-lint.sh` 時才要，它的版本照 `bin/fm-lint.sh --required-version`，這一節不另外寫。
@@ -244,8 +246,8 @@ bin/fm-board.sh install-rules
 規則是 first mate 的，所以安裝的指令與範本（`fm-board/rules/`）都在 first mate 這一側。
 它們在 guybeju/myshape 的 `adapters/firstmate/fm-board/rules/` 寫，跟著釘住的副本進來。
 
-**確認**：輸出有 `captain.md：新增（v21）` 與 `captain-shared.md：新增（v6）`（已經裝過的是 `已更新` 或 `已是最新`）。
-之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v21）；captain-shared.md 和範本相同（v6）`。
+**確認**：輸出有 `captain.md：新增（v21）` 與 `captain-shared.md：新增（v7）`（已經裝過的是 `已更新` 或 `已是最新`）。
+之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v21）；captain-shared.md 和範本相同（v7）`。
 裝完重開主 first mate 的 session：規則在下一次 session 開始或下一次壓縮之後才生效（`install-rules` 自己也會印這一句）。
 重開的 session 的啟動摘要裡會有第 5 步說的那一行；服務一直開著時是 `看板服務：在跑`。
 
