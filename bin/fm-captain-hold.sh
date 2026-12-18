@@ -1642,10 +1642,18 @@ answer_in_force() {  # <show-output> <answer-record>
   [ "$(show_field_value "$1" hold_until)" = "$day" ]
 }
 
+# Today's UTC date, from the same clock override as the hold-set stamp.
+utc_today() {
+  local now=${FM_CAPTAIN_HOLD_NOW:-}
+  [ -n "$now" ] || now=$(date -u +%Y-%m-%d)
+  printf '%s\n' "${now%%T*}"
+}
+
 validate_deferral_date() {  # <date>
   jq -en --arg date "$1" \
     'try ((($date + "T00:00:00Z") | fromdateiso8601 | strftime("%Y-%m-%d")) == $date) catch false' >/dev/null \
     || fail "not a calendar date: $1"
+  [[ "$1" > "$(utc_today)" ]] || fail "the date must be later than today (UTC): $1"
 }
 
 # Put a captain call off with the answer in DECISION_TEXT. Only `answers` calls
@@ -1662,6 +1670,8 @@ defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty>
   if [ -n "$seen" ]; then
     [ "${seen#* }" = "${record#* }" ] || fail "answer id $answer_id was already used for another answer"
     answer_in_force "$show" "$seen" || fail "changed since this answer"
+    [ -z "$until" ] || [[ "$until" > "$(utc_today)" ]] \
+      || fail "its date has come; the call is open again"
     return 0
   fi
   [ "$(show_field "$show" state)" != "done" ] || fail "already closed"

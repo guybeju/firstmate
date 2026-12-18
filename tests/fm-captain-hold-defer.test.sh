@@ -170,3 +170,22 @@ done
 assert_bucket live "$home" ids 'a refused answer id still deferred the call'
 expect_line 'recorded: ids' 'a 128-character answer id was refused' "$home" ids wait defer '' "$long_id"
 pass 'an answer id that cannot be written to the record is refused'
+
+# --- a date that cannot bring the call back --------------------------------
+
+ask_in "$home" past
+today=$(date -u +%Y-%m-%d)
+for day in 2020-01-01 "$today" 2099-02-30; do
+  out=$(feed "$home" past wait defer "$day" "w-$day" || true)
+  case "$out" in
+    "skipped: past (the date must be later than today (UTC): $day)"*|"skipped: past (not a calendar date: $day)"*) : ;;
+    *) fail "the date $day was not skipped with a reason: $out" ;;
+  esac
+done
+assert_bucket live "$home" past 'a refused date still put the call off'
+FM_CAPTAIN_HOLD_NOW=2098-12-30T00:00:00Z feed "$home" past wait defer 2099-01-01 w-late >/dev/null \
+  || fail 'a date after today was refused'
+out=$(FM_CAPTAIN_HOLD_NOW=2099-06-01T00:00:00Z feed "$home" past wait defer 2099-01-01 w-late || true)
+[ "$(printf '%s\n' "$out" | head -1)" = 'skipped: past (its date has come; the call is open again)' ] \
+  || fail "a late resend was judged by its date instead of by its id: $out"
+pass 'a date that is not in the future is skipped, and a resend is recognised before its date'
