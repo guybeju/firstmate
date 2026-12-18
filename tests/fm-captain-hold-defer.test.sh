@@ -220,13 +220,18 @@ run_hold revisit repeat >/dev/null || fail 'a deferral kept through a repeated h
 assert_bucket live "$home" repeat 'revisit did not bring back a deferral kept through a repeated hold'
 pass 'repeating the same question keeps its deferral'
 
+# The default age limit, on calls first held years ago.
+assert_old_call_live() {  # <task-id> <message>
+  local got
+  got=$(FM_HOME="$home" "$ROOT/bin/fm-fleet-snapshot.sh" --json \
+    | jq -r --arg id "$1" '.backlog.records[] | select(.id == $id) | .hold_bucket')
+  [ "$got" = live ] || fail "$2: expected live, got $got"
+}
 FM_CAPTAIN_HOLD_NOW=2020-01-01T00:00:00Z ask_in "$home" old-revisited --on-answer release
 expect_line 'recorded: old-revisited' 'the deferral was not recorded' "$home" old-revisited wait defer '' w-1
 run_hold revisit old-revisited >/dev/null
 run_hold hold old-revisited --reason "$REASON" --on-answer close >/dev/null
-got=$(FM_HOME="$home" "$ROOT/bin/fm-fleet-snapshot.sh" --json \
-  | jq -r '.backlog.records[] | select(.id == "old-revisited") | .hold_bucket')
-[ "$got" = live ] || fail "repeating the question aged a call the captain had just revisited: $got"
+assert_old_call_live old-revisited 'repeating the question aged a call the captain had just revisited'
 pass 'repeating the question keeps a revisited call open'
 
 ask_in "$home" new-question
@@ -238,6 +243,10 @@ expect_line 'skipped: new-question (changed since this answer)' 'a late resend a
 assert_bucket live "$home" new-question 'a late resend of the old answer deferred the new question'
 expect_line 'recorded: new-question' 'the new question could not be put off' "$home" new-question wait defer '' w-2
 assert_bucket deferred "$home" new-question 'the new question was not put off by its own answer'
+FM_CAPTAIN_HOLD_NOW=2020-01-01T00:00:00Z ask_in "$home" old-question
+expect_line 'recorded: old-question' 'the deferral was not recorded' "$home" old-question wait defer '' w-1
+run_hold hold old-question --reason "$OTHER_REASON" >/dev/null
+assert_old_call_live old-question 'a new question took the age of the one that was put off'
 pass 'a different question is open until its own answer, and an old answer cannot put it off'
 
 ask_in "$home" new-hold --on-answer release
@@ -286,6 +295,11 @@ run_hold hold lost-date --reason "$REASON" >/dev/null
 assert_bucket live "$home" lost-date 'a repeated hold without the date left the call put off for ever'
 expect_line 'skipped: lost-date (changed since this answer)' 'a resend claimed a date the call no longer has' \
   "$home" lost-date wait defer 2099-01-01 w-1
+FM_CAPTAIN_HOLD_NOW=2020-01-01T00:00:00Z ask_in "$home" old-lost-date
+expect_line 'recorded: old-lost-date' 'the dated deferral was not recorded' \
+  "$home" old-lost-date wait defer 2099-01-01 w-1
+run_hold hold old-lost-date --reason "$REASON" >/dev/null
+assert_old_call_live old-lost-date 'a call that lost its date aged out of sight'
 pass 'a deferral that lost its date is open again'
 
 # --- a second mate tells its parent home -----------------------------------

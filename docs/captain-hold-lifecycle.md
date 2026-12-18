@@ -251,11 +251,11 @@ The deferral is stored at the top of the task body: a state line directly under 
 | An answer with an id not seen before | Replaces it. |
 | A resend of an answer already seen | Nothing; the id decides, not the words and the date. |
 | `hold` repeated with the same reason under the same active hold | Kept, with its place in the body. |
-| Any other `hold` | Removed, so a new question and a new hold start open. |
+| Any other `hold` | Removed, so a new question and a new hold start open, with their age counted from that moment. |
 | `revisit` | Removed; the question is live again, and its age counts from that moment. |
-| The hold's date is lost or has come | The call is live. |
+| The hold's date is lost or has come | The call is live, whatever its age. |
 
-The seen ids stay in the body through all of these, so a late resend of an old "later" never puts a newer question off.
+The seen ids stay in the body through all of these, so a late resend of an old "later" never puts a newer question off, and an id that put the call off cannot close or release it.
 Body text cannot pass for a deferral on a new hold, because `hold` removes such a line there.
 
 What code cannot prove is that a `defer` line carries the captain's own word; the [lifecycle policy](../.agents/skills/captain-hold-lifecycle/SKILL.md#policy) owns that rule, and the recorded words and source are how a wrong deferral is found.

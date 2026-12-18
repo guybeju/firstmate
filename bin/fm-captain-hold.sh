@@ -924,6 +924,15 @@ body_below_state() {  # <decoded-task-body>
     { below = 1; print }'
 }
 
+# Every deferring answer this body has seen, newest first, one
+# `<answer id> <digest> defer <date or ->` record per line, where the id is
+# `(none)` for an answer that came without one. The records
+# stay through a revisit, a new question and a new hold, so a late resend is
+# recognised whatever happened to the call since.
+answer_records() {  # <decoded-task-body>
+  printf '%s\n' "$1" | sed -n 's/^Captain answer id: //p'
+}
+
 write_hold_set_stamp() {  # <task-id> <shown-body> <timestamp> <preserve-existing-0-or-1>
   local id=$1 body=$2 hold_set=$3 preserve=$4 existing new_body tmp
   body=$(decode_shown_value "$body") \
@@ -1013,22 +1022,33 @@ decoded_hold_reason() {  # <show-output>
     | fm_hold_reason_decode_stream json | jq -r '.records[0].hold_reason'
 }
 
+# End a deferral: the state line goes, and the age of the open question counts
+# from now, because the time it was put off is not time the captain left it.
+end_deferral() {  # <task-id> <decoded-body> [tasks-axi update args...]
+  local id=$1 body=$2 digest stamp tmp
+  shift 2
+  stamp=$(body_hold_set_timestamp "$body")
+  digest=$(answer_records "$body" | awk 'NR == 1 { print $2 }')
+  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-captain-hold-state.XXXXXX") \
+    || fail "cannot stage the end of the deferral of $id"
+  if ! printf 'Captain hold set: %s\nCaptain revisit digest: %s\nCaptain revisit at: %s; held %s\n\n%s\n' \
+      "$stamp" "${digest:--}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$stamp" \
+      "$(body_below_state "$body")" > "$tmp" \
+    || ! tasks_axi update "$id" --body-file "$tmp" "$@" >/dev/null; then
+    rm -f -- "$tmp"
+    fail "could not end the deferral of $id"
+  fi
+  rm -f -- "$tmp"
+}
+
 # A deferral belongs to the one question it answered. `hold` calls this unless
 # it repeats that question under the same active hold, so a line left from an
 # earlier call, or one that was ordinary text at the top of the body, never
 # puts the new call off.
 drop_action_state() {  # <task-id> <shown-body>
-  local id=$1 body tmp
-  body=$(decode_shown_value "$2") || fail "could not decode the existing body for $id"
-  [ -n "$(body_action_state "$body")" ] || return 0
-  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-captain-hold-state.XXXXXX") \
-    || fail "cannot stage the body of $id without its old deferral"
-  if ! printf '%s\n\n%s\n' "$(printf '%s\n' "$body" | sed -n 1p)" "$(body_below_state "$body")" > "$tmp" \
-    || ! tasks_axi update "$id" --body-file "$tmp" >/dev/null; then
-    rm -f -- "$tmp"
-    fail "could not remove the old deferral from $id"
-  fi
-  rm -f -- "$tmp"
+  local body
+  body=$(decode_shown_value "$2") || fail "could not decode the existing body for $1"
+  [ -z "$(body_action_state "$body")" ] || end_deferral "$1" "$body"
 }
 
 # Best-effort restoration removes a refused hold attempt's stamp while
@@ -1661,15 +1681,6 @@ command_answer() {
 
 # --- the one keyed-answer intake, and the source bindings that feed it --------
 
-# Every deferring answer this body has seen, newest first, one
-# `<answer id> <digest> defer <date or ->` record per line, where the id is
-# `(none)` for an answer that came without one. The records
-# stay through a revisit, a new question and a new hold, so a late resend is
-# recognised whatever happened to the call since.
-answer_records() {  # <decoded-task-body>
-  printf '%s\n' "$1" | sed -n 's/^Captain answer id: //p'
-}
-
 # An empty id means the channel sent none.
 valid_answer_id() {  # <answer-id-or-empty>
   local LC_ALL=C
@@ -1767,7 +1778,7 @@ defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty> <source> <an
 }
 
 command_revisit() {
-  local id=${1:-} show body tmp digest revisit_marker stamp now
+  local id=${1:-} show body digest
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   validate_slug task-id "$id"
   acquire_task_control_lock "$id"
@@ -1776,29 +1787,19 @@ command_revisit() {
   [ "$(show_field "$show" state)" != "done" ] || fail "task $id is closed"
   [ "$(show_field_value "$show" hold_kind)" = captain ] || fail "task $id is not held"
   body=$(decode_shown_value "$(show_field "$show" body)")
-  stamp=$(body_hold_set_timestamp "$body")
-  [ -n "$stamp" ] || fail "task $id has no hold timestamp"
+  [ -n "$(body_hold_set_timestamp "$body")" ] || fail "task $id has no hold timestamp"
   digest=$(answer_records "$body" | awk 'NR == 1 { print $2 }')
-  revisit_marker="Captain revisit digest: $digest"
   if [ -z "$(body_action_state "$body")" ]; then
-    if [ -n "$digest" ] && printf '%s\n' "$body" | grep -Fx "$revisit_marker" >/dev/null; then
+    if [ -n "$digest" ] && printf '%s\n' "$body" | grep -Fx "Captain revisit digest: $digest" >/dev/null; then
       publish_open_call "$id" "$show" "$(decoded_hold_reason "$show")"
       printf 'revisited: %s\n' "$id"
       return 0
     fi
     fail "task $id is not deferred"
   fi
-  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   tasks_axi hold "$id" --reason "$(show_field_value "$show" hold_reason)" --kind captain >/dev/null \
     || fail "cannot revisit $id"
-  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-revisit.XXXXXX") || fail 'cannot stage revisit'
-  printf 'Captain hold set: %s\n%s\nCaptain revisit at: %s; held %s\n%s\n' \
-    "$stamp" "$revisit_marker" "$now" "$stamp" "$(body_below_state "$body")" > "$tmp"
-  if ! tasks_axi update "$id" --body-file "$tmp" --archive-body >/dev/null; then
-    rm -f -- "$tmp"
-    fail "cannot record revisit for $id"
-  fi
-  rm -f -- "$tmp"
+  end_deferral "$id" "$body" --archive-body
   task_show_or_fail "$id" "task $id disappeared while it was revisited"
   publish_open_call "$id" "$show" "$(decoded_hold_reason "$show")"
   printf 'revisited: %s\n' "$id"

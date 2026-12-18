@@ -550,7 +550,7 @@ backlog_json() (  # [<backlog-path>] - defaults to this home's $BACKLOG
         if (.body_lines | length) > 0 then
           .hold_set = cap(.body_lines[0]; "^Captain hold set:[[:space:]]*(?<v>[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?)$")
           | .action_state = (if .hold_set == null then null
-              else cap(.body_lines[1] // ""; "^Captain action state: (?<v>defer) -$") end)
+              else cap(.body_lines[1] // ""; "^Captain action state: (?<v>defer (?:-|[0-9]{4}-[0-9]{2}-[0-9]{2}))$") end)
           | .revisit_at = (
               (if (.body_lines[1] // "" | startswith("Captain revisit digest: ")) then .body_lines[2]
                else "" end
@@ -589,8 +589,9 @@ backlog_json() (  # [<backlog-path>] - defaults to this home's $BACKLOG
               (if .hold_kind != "captain" or .hold_reason == null or .state == "done" then null
                elif (.unresolved_blocker_ids | length) > 0 then "blocked"
                elif .hold_until != null and .hold_until > $today then "dated"
-               elif .action_state == "defer" and .hold_until == null then "deferred"
-               elif .hold_until == null and .hold_age_days != null
+               elif .action_state == "defer -" and .hold_until == null then "deferred"
+               # A dated deferral whose date is gone from the hold is open, at any age.
+               elif .hold_until == null and .action_state == null and .hold_age_days != null
                     and .hold_age_days >= $age_days then "aged"
                else "live" end)
           | .captain_actionable = (.hold_bucket == "live")
