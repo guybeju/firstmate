@@ -1586,51 +1586,109 @@ command_answer() {
 
 # --- the one keyed-answer intake, and the source bindings that feed it --------
 
+# The value of the deferral state line, or nothing. The line counts only as the
+# second non-blank line of a stamped body, the way bin/fm-fleet-snapshot.sh
+# reads it.
+body_action_state() {  # <decoded-task-body>
+  [ -n "$(body_hold_set_timestamp "$1")" ] || return 0
+  printf '%s\n' "$1" | awk -v prefix='Captain action state: ' '
+    { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+    $0 == "" { next }
+    ++seen == 2 { if (index($0, prefix) == 1) print substr($0, length(prefix) + 1); exit }'
+}
+
+# The body without its stamp line and without a deferral state under it.
+body_below_state() {  # <decoded-task-body>
+  printf '%s\n' "$1" | awk -v prefix='Captain action state: ' '
+    NR == 1 || below { if (NR > 1) print; next }
+    { line = $0; sub(/^[[:space:]]+/, "", line) }
+    line == "" || index(line, prefix) == 1 { next }
+    { below = 1; print }'
+}
+
+# Every deferring answer this body has seen, newest first, one
+# `<answer id> <digest> defer <date or ->` record per line, where the id is
+# `(none)` for an answer that came without one. The records
+# stay through a revisit, a new question and a new hold, so a late resend is
+# recognised whatever happened to the call since.
+answer_records() {  # <decoded-task-body>
+  printf '%s\n' "$1" | sed -n 's/^Captain answer id: //p'
+}
+
+# An empty id means the channel sent none.
+valid_answer_id() {  # <answer-id-or-empty>
+  local LC_ALL=C
+  case "$1" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+  [ "${#1}" -le 128 ]
+}
+
+# The record of an answer already seen, or nothing. With an answer id, the id
+# alone decides; without one, the answer's words and date do.
+seen_answer_record() {  # <decoded-task-body> <answer-id-or-empty> <digest> <date-or-->
+  answer_records "$1" | awk -v id="$2" -v digest="$3" -v day="$4" '
+    (id != "" && $1 == id) || (id == "" && $2 == digest && $4 == day) { print; exit }'
+}
+
+# True while the call in `show` is put off by exactly this recorded answer: it
+# is the newest one, its state line stands, and the hold carries its date.
+answer_in_force() {  # <show-output> <answer-record>
+  local body day=${2##* }
+  [ "$(show_field "$1" state)" != "done" ] || return 1
+  [ "$(show_field_value "$1" hold_kind)" = captain ] || return 1
+  body=$(decode_shown_value "$(show_field "$1" body)") || return 1
+  [ "$(answer_records "$body" | head -1)" = "$2" ] || return 1
+  [ "$(body_action_state "$body")" = "defer $day" ] || return 1
+  [ "$day" != - ] || day=''
+  [ "$(show_field_value "$1" hold_until)" = "$day" ]
+}
+
+validate_deferral_date() {  # <date>
+  jq -en --arg date "$1" \
+    'try ((($date + "T00:00:00Z") | fromdateiso8601 | strftime("%Y-%m-%d")) == $date) catch false' >/dev/null \
+    || fail "not a calendar date: $1"
+}
+
 # Put a captain call off with the answer in DECISION_TEXT. Only `answers` calls
 # this, and no command of this script other than `answers` sets the deferral, so
 # a call is never put off without an answer on the intake.
-defer_answer() {  # <task-id> <until-or-empty>
-  local id=$1 until=$2 show body stamp marker tmp reason old encoded
-  if [ -n "$until" ]; then
-    case "$until" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) : ;; *) fail 'invalid deferral date' ;; esac
-    jq -en --arg date "$until" 'try ((($date + "T00:00:00Z") | fromdateiso8601 | strftime("%Y-%m-%d")) == $date) catch false' >/dev/null \
-      || fail 'invalid deferral date'
-  fi
+defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty>
+  local id=$1 until=$2 answer_id=$3 show body stamp record seen encoded tmp
+  local -a until_args=()
+  record="${answer_id:-(none)} $DECISION_DIGEST defer ${until:--}"
   acquire_task_control_lock "$id"
   task_show_or_fail "$id" "task $id is absent"
-  [ "$(show_field "$show" state)" != "done" ] || fail "task $id is closed"
-  [ "$(show_field_value "$show" hold_kind)" = captain ] || fail "task $id is not held for the captain"
   body=$(decode_shown_value "$(show_field "$show" body)") || fail "could not decode the body of $id"
+  seen=$(seen_answer_record "$body" "$answer_id" "$DECISION_DIGEST" "${until:--}")
+  if [ -n "$seen" ]; then
+    [ "${seen#* }" = "${record#* }" ] || fail "answer id $answer_id was already used for another answer"
+    answer_in_force "$show" "$seen" || fail "changed since this answer"
+    return 0
+  fi
+  [ "$(show_field "$show" state)" != "done" ] || fail "already closed"
+  [ "$(show_field_value "$show" hold_kind)" = captain ] || fail "not held for the captain"
+  [ -z "$until" ] || validate_deferral_date "$until"
   stamp=$(body_hold_set_timestamp "$body")
   [ -n "$stamp" ] || fail "task $id has no hold timestamp"
-  marker="Captain response digest: $DECISION_DIGEST defer ${until:--}"
-  old=$(printf '%s\n' "$body" | grep -F 'Captain response digest: ' | head -1 || true)
-  if printf '%s\n' "$body" | grep -Fx "$marker" >/dev/null; then
-    [ "$old" = "$marker" ] || return 0
-    [ "$(printf '%s\n' "$body" | sed -n '2p')" = "Captain action state: defer ${until:--}" ] || return 0
-  else
-    body=$(printf '%s\n' "$body" | awk 'NR == 2 && /^Captain action state: / { next } { print }')
-    body=${body#"Captain hold set: $stamp"}
-    encoded=$(printf '%s' "$DECISION_TEXT" | jq -Rs .) || fail 'cannot encode response'
-    tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-defer.XXXXXX") || fail 'cannot stage response'
-    printf 'Captain hold set: %s\nCaptain action state: defer %s\n%s\nCaptain response JSON: %s\n%s\n' \
-      "$stamp" "${until:--}" "$marker" "$encoded" "$body" > "$tmp"
-    if ! tasks_axi update "$id" --body-file "$tmp" --archive-body >/dev/null; then
-      rm -f -- "$tmp"
-      fail "cannot record response for $id"
-    fi
+  encoded=$(printf '%s' "$DECISION_TEXT" | jq -Rs .) || fail "cannot encode the answer"
+  # The date first: an interruption before the record leaves a resend that is
+  # still applied in full, never a record of an answer that did not take.
+  [ -z "$until" ] || until_args=(--until "$until")
+  tasks_axi hold "$id" --reason "$(show_field_value "$show" hold_reason)" --kind captain \
+    ${until_args[@]+"${until_args[@]}"} >/dev/null || fail "cannot set the date of $id"
+  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-defer.XXXXXX") || fail "cannot stage the answer"
+  if ! printf 'Captain hold set: %s\nCaptain action state: defer %s\nCaptain answer id: %s\nCaptain response JSON: %s\n\n%s\n' \
+      "$stamp" "${until:--}" "$record" "$encoded" "$(body_below_state "$body")" > "$tmp" \
+    || ! tasks_axi update "$id" --body-file "$tmp" --archive-body >/dev/null; then
     rm -f -- "$tmp"
+    fail "cannot record the answer on $id"
   fi
-  reason=$(show_field_value "$show" hold_reason)
-  if [ -n "$until" ]; then
-    tasks_axi hold "$id" --reason "$reason" --kind captain --until "$until" >/dev/null || fail "cannot defer $id"
-  else
-    tasks_axi hold "$id" --reason "$reason" --kind captain >/dev/null || fail "cannot update hold $id"
-  fi
+  rm -f -- "$tmp"
+  task_show_or_fail "$id" "task $id disappeared while its answer was recorded"
+  answer_in_force "$show" "$record" || fail "the answer was written but $id is not put off"
 }
 
 command_revisit() {
-  local id=${1:-} show body reason tmp current digest revisit_marker stamp now
+  local id=${1:-} show body tmp digest revisit_marker stamp now
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   validate_slug task-id "$id"
   acquire_task_control_lock "$id"
@@ -1641,25 +1699,21 @@ command_revisit() {
   body=$(decode_shown_value "$(show_field "$show" body)")
   stamp=$(body_hold_set_timestamp "$body")
   [ -n "$stamp" ] || fail "task $id has no hold timestamp"
-  current=$(printf '%s\n' "$body" | sed -n '2p')
-  digest=$(printf '%s\n' "$body" | sed -n 's/^Captain response digest: //p' | head -1)
+  digest=$(answer_records "$body" | awk 'NR == 1 { print $2 }')
   revisit_marker="Captain revisit digest: $digest"
-  case "$current" in
-    'Captain action state: defer '*) : ;;
-    *)
-      if [ -n "$digest" ] && printf '%s\n' "$body" | grep -Fx "$revisit_marker" >/dev/null; then
-        printf 'revisited: %s\n' "$id"
-        return 0
-      fi
-      fail "task $id is not deferred"
-      ;;
-  esac
-  reason=$(show_field_value "$show" hold_reason)
+  if [ -z "$(body_action_state "$body")" ]; then
+    if [ -n "$digest" ] && printf '%s\n' "$body" | grep -Fx "$revisit_marker" >/dev/null; then
+      printf 'revisited: %s\n' "$id"
+      return 0
+    fi
+    fail "task $id is not deferred"
+  fi
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  tasks_axi hold "$id" --reason "$reason" --kind captain >/dev/null || fail "cannot revisit $id"
+  tasks_axi hold "$id" --reason "$(show_field_value "$show" hold_reason)" --kind captain >/dev/null \
+    || fail "cannot revisit $id"
   tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-revisit.XXXXXX") || fail 'cannot stage revisit'
-  printf '%s\n' "$body" | awk -v marker="$revisit_marker" -v now="$now" -v stamp="$stamp" \
-    'NR == 2 { print marker; print "Captain revisit at: " now "; held " stamp; next } { print }' > "$tmp"
+  printf 'Captain hold set: %s\n%s\nCaptain revisit at: %s; held %s\n%s\n' \
+    "$stamp" "$revisit_marker" "$now" "$stamp" "$(body_below_state "$body")" > "$tmp"
   if ! tasks_axi update "$id" --body-file "$tmp" --archive-body >/dev/null; then
     rm -f -- "$tmp"
     fail "cannot record revisit for $id"
@@ -1762,7 +1816,7 @@ sanitize_reconcile_provenance() {
 }
 
 command_answers() {
-  local origin='' source='' row rest key answer label mode until id show state hold_kind body digest legacy_digest legacy_key
+  local origin='' source='' row rest key answer label mode until answer_id id show state hold_kind body digest legacy_digest legacy_key
   local recorded_digest recorded_mode occurrence tmp err closed=0 recorded=0 skipped=0 reason release_flag tab=$'\t'
   local resolve_rc defer_status
   while [ "$#" -gt 0 ]; do
@@ -1794,7 +1848,8 @@ command_answers() {
     case "$rest" in *"$tab"*) rest=${rest#*"$tab"} ;; *) rest='' ;; esac
     label=${rest%%"$tab"*}
     case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; mode=${rest%%"$tab"*} ;; *) rest=''; mode='' ;; esac
-    case "$rest" in *"$tab"*) until=${rest#*"$tab"} ;; *) until='' ;; esac
+    case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; until=${rest%%"$tab"*} ;; *) rest=''; until='' ;; esac
+    case "$rest" in *"$tab"*) answer_id=${rest#*"$tab"} ;; *) answer_id='' ;; esac
     [ -n "${key:-}" ] || continue
     case "$key" in *[!A-Za-z0-9._-]*) continue ;; esac
     [ "${#key}" -le 128 ] || continue
@@ -1826,6 +1881,11 @@ command_answers() {
         continue
         ;;
     esac
+    if ! valid_answer_id "$answer_id"; then
+      printf 'refused: %s (answer id must be 1 to 128 characters from A-Z a-z 0-9 . _ -)\n' "$key"
+      skipped=$((skipped + 1))
+      continue
+    fi
     if [ -n "$until" ] && [ "$mode" != defer ]; then
       printf 'skipped: %s (date requires defer mode)\n' "$key"
       skipped=$((skipped + 1))
@@ -1858,6 +1918,26 @@ command_answers() {
     fi
     keyed_decision_text "$source" "$id" "$answer" "$label" > "$tmp" \
       || fail "cannot stage the captain decision for $id"
+    if [ "$mode" = defer ]; then
+      # A subshell keeps one refused line from stopping the rest. It does not
+      # inherit the EXIT trap that releases the task lock, so it sets its own.
+      defer_status=0
+      (
+        trap captain_hold_cleanup EXIT
+        load_decision "$tmp"
+        defer_answer "$id" "$until" "$answer_id"
+      ) </dev/null >/dev/null 2>"$err" || defer_status=$?
+      if [ "$defer_status" -eq 0 ]; then
+        [ ! -s "$err" ] || cat "$err" >&2
+        printf 'recorded: %s\n' "$id"
+        recorded=$((recorded + 1))
+      else
+        reason=$(tr -d '\n' < "$err" | sed 's/^fm-captain-hold: //')
+        printf 'skipped: %s (%s)\n' "$id" "$reason"
+        skipped=$((skipped + 1))
+      fi
+      continue
+    fi
     digest=$(sha256_text "$(cat "$tmp")")
     legacy_digest=''
     if [ "$id" != "$key" ]; then
@@ -1878,12 +1958,6 @@ command_answers() {
     body=$(show_field "$show" body)
     recorded_digest=$(recorded_decision_digest "$body" || true)
     recorded_mode=$(recorded_resolution_mode "$body" || true)
-    if [ "$state" = "done" ] && [ "$mode" = defer ] \
-      && decode_shown_value "$body" | grep -Fx "Captain response digest: $digest $mode ${until:--}" >/dev/null; then
-      printf 'recorded: %s\n' "$id"
-      recorded=$((recorded + 1))
-      continue
-    fi
     if body_has_resolution_record "$body" \
       && { [ "$recorded_digest" = "$digest" ] \
         || { case "$body" in *"Resolution recorded by fm-decision-hold."*) true ;; *) false ;; esac \
@@ -1911,26 +1985,6 @@ command_answers() {
     if [ "$hold_kind" != captain ]; then
       printf 'skipped: %s (not held for the captain)\n' "$id"
       skipped=$((skipped + 1))
-      continue
-    fi
-    if [ "$mode" = defer ]; then
-      # A subshell keeps one refused line from stopping the rest. It does not
-      # inherit the EXIT trap that releases the task lock, so it sets its own.
-      defer_status=0
-      (
-        trap captain_hold_cleanup EXIT
-        load_decision "$tmp"
-        defer_answer "$id" "$until"
-      ) </dev/null >/dev/null 2>"$err" || defer_status=$?
-      if [ "$defer_status" -eq 0 ]; then
-        [ ! -s "$err" ] || cat "$err" >&2
-        printf 'recorded: %s\n' "$id"
-        recorded=$((recorded + 1))
-      else
-        reason=$(tr -d '\n' < "$err" | sed 's/^fm-captain-hold: //')
-        printf 'skipped: %s (%s)\n' "$id" "$reason"
-        skipped=$((skipped + 1))
-      fi
       continue
     fi
     # shellcheck disable=SC2086  # release_flag is empty or a single literal flag.

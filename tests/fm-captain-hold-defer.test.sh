@@ -32,7 +32,8 @@ run_hold revisit dated >/dev/null
 show_task dated | grep -F '  hold_until: 2099-01-01' >/dev/null && fail 'revisit retained the old date'
 pass 'deferred calls remain visible and can be revisited'
 run_hold hold returning --title 'Review a third change' --reason 'Review is pending' >/dev/null
-printf 'later\tlater\tLater\tdefer\n' | run_hold answers --source test >/dev/null
+printf 'later\tlater\tLater\tdefer\n' | run_hold answers --source test >/dev/null 2>&1 \
+  && fail 'a replay after a revisit was reported as recorded'
 snapshot=$(FM_HOME="$home" FM_SNAPSHOT_UNDATED_HOLD_AGE_DAYS=9999 "$ROOT/bin/fm-fleet-snapshot.sh" --json)
 printf '%s' "$snapshot" | jq -e '.backlog.records[] | select(.id == "later") | .hold_bucket == "live"' >/dev/null || fail 'replayed deferral undid an explicit revisit'
 pass 'replay survives revisit'
@@ -116,3 +117,56 @@ run_hold pending no-pending --decision-file "$home/words.txt" --mode defer >/dev
 [ "$(show_task no-pending)" = "$before" ] || fail 'the refused pending command changed the task'
 assert_bucket live "$home" no-pending 'the refused pending command put the call off'
 pass 'pending is an unknown command and changes nothing'
+
+# --- one answer, its id, and what a resend may do ---------------------------
+
+ask_in "$home" resend
+expect_line 'recorded: resend' 'a first "wait" was not recorded' "$home" resend wait defer '' w-1
+assert_bucket deferred "$home" resend 'a recorded deferral is not shown as deferred'
+expect_line 'recorded: resend' 'a resend of the answer in force was not confirmed' "$home" resend wait defer '' w-1
+run_hold revisit resend >/dev/null
+expect_line 'skipped: resend (changed since this answer)' 'a resend after a revisit was applied again' \
+  "$home" resend wait defer '' w-1
+assert_bucket live "$home" resend 'a resend after a revisit deferred the call again'
+expect_line 'recorded: resend' 'the same words under a new id were not applied' "$home" resend wait defer '' w-2
+assert_bucket deferred "$home" resend 'the same words under a new id did not defer the call'
+run_hold revisit resend >/dev/null
+printf 'resend\twait\twait\tdefer\n' | run_hold answers --source "no-id channel" >/dev/null \
+  || fail 'an answer without an id was not recorded'
+run_hold revisit resend >/dev/null
+out=$(printf 'resend\twait\twait\tdefer\n' | run_hold answers --source "no-id channel" || true)
+[ "$(printf '%s\n' "$out" | head -1)" = 'skipped: resend (changed since this answer)' ] \
+  || fail "a repeat without an id that is no longer in force was reported as recorded: $out"
+assert_bucket live "$home" resend 'a repeat without an id deferred a revisited call'
+pass 'a new answer id defers again and a resend after a revisit does not'
+
+ask_in "$home" dates
+for line in '2099-01-01 w-a' '2099-02-01 w-b' '2099-01-01 w-c'; do
+  expect_line 'recorded: dates' "the answer $line was not recorded" "$home" dates wait defer ${line% *} ${line#* }
+done
+[ "$(hold_until_of "$home" dates)" = 2099-01-01 ] \
+  || fail "going back to the first date with a new answer left $(hold_until_of "$home" dates)"
+expect_line 'skipped: dates (changed since this answer)' 'a resend of a replaced date was confirmed' \
+  "$home" dates wait defer 2099-02-01 w-b
+[ "$(hold_until_of "$home" dates)" = 2099-01-01 ] || fail 'a resend of a replaced date changed the date'
+pass 'each new answer sets its own date, and a resend of a replaced one is skipped'
+
+expect_line 'skipped: dates (answer id w-c was already used for another answer)' \
+  'an id reused for other words was confirmed' "$home" dates later defer '' w-c
+expect_line 'skipped: dates (answer id w-c was already used for another answer)' \
+  'an id reused for another date was confirmed' "$home" dates wait defer 2099-03-01 w-c
+[ "$(hold_until_of "$home" dates)" = 2099-01-01 ] || fail 'a reused answer id changed the call'
+pass 'an answer id used again for another answer is skipped'
+
+ask_in "$home" ids
+long_id=$(printf '%0128d' 0)
+for bad in 'bad id' 'id;x' "${long_id}0"; do
+  out=$(feed "$home" ids wait defer '' "$bad" || printf 'rc=%s\n' "$?")
+  case "$out" in
+    'refused: ids (answer id must be 1 to 128 characters from A-Z a-z 0-9 . _ -)'*'rc=1') : ;;
+    *) fail "the answer id '$bad' was not refused: $out" ;;
+  esac
+done
+assert_bucket live "$home" ids 'a refused answer id still deferred the call'
+expect_line 'recorded: ids' 'a 128-character answer id was refused' "$home" ids wait defer '' "$long_id"
+pass 'an answer id that cannot be written to the record is refused'
