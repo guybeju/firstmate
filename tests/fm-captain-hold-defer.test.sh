@@ -142,7 +142,7 @@ pass 'a new answer id defers again and a resend after a revisit does not'
 
 ask_in "$home" dates
 for line in '2099-01-01 w-a' '2099-02-01 w-b' '2099-01-01 w-c'; do
-  expect_line 'recorded: dates' "the answer $line was not recorded" "$home" dates wait defer ${line% *} ${line#* }
+  expect_line 'recorded: dates' "the answer $line was not recorded" "$home" dates wait defer "${line% *}" "${line#* }"
 done
 [ "$(hold_until_of "$home" dates)" = 2099-01-01 ] \
   || fail "going back to the first date with a new answer left $(hold_until_of "$home" dates)"
@@ -189,6 +189,23 @@ out=$(FM_CAPTAIN_HOLD_NOW=2099-06-01T00:00:00Z feed "$home" past wait defer 2099
 [ "$(printf '%s\n' "$out" | head -1)" = 'skipped: past (its date has come; the call is open again)' ] \
   || fail "a late resend was judged by its date instead of by its id: $out"
 pass 'a date that is not in the future is skipped, and a resend is recognised before its date'
+
+# --- one refused line does not stop the others ------------------------------
+
+ask_in "$home" first-line
+ask_in "$home" second-line
+rc=0
+out=$(printf '%s\twait\twait\tdefer\t%s\t%s\n' first-line 2020-01-01 w-1 second-line 2099-01-01 w-2 \
+  | run_hold answers --source 'the test channel') || rc=$?
+[ "$rc" = 1 ] || fail "an intake with a refused line exited $rc"
+case "$out" in
+  'skipped: first-line ('*$'\nrecorded: second-line\nanswers: closed=0 recorded=1 skipped=1') : ;;
+  *) fail "a refused line stopped the next one: $out" ;;
+esac
+for lock in "$home/state/.control-first-line.lock" "$home/state/.control-second-line.lock"; do
+  if [ -e "$lock" ] || [ -L "$lock" ]; then fail "a deferral left its task locked: $lock"; fi
+done
+pass 'a refused deferral lets the next line through and leaves no lock'
 
 # --- what a repeated or changed hold does to a deferral --------------------
 
