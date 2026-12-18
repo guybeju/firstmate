@@ -57,9 +57,12 @@
 # `complete` and `verify` check. The reason may hold parentheses and line breaks:
 # tasks-axi refuses them, so `hold` escapes them where it writes the reason and
 # readers decode them (bin/fm-hold-reason-lib.sh owns the encoding).
-# `--until` records the captain's own deferral date through `tasks-axi hold
-# --until`, so a "revisit later" answer is stored as a date instead of a live
-# card.
+# `--until` holds the task with a date through `tasks-axi hold --until`, so a
+# question that is not due yet is stored as a date instead of a live card.
+# Repeating an active hold with the same reason keeps a deferral the captain
+# gave through `answers`; any other hold removes it, so a new question or a new
+# hold always starts open. A repeat without --until drops a date, and a call
+# whose deferral lost its date is open again.
 # `--on-answer` records, on a `Captain hold on answer: close|release` body line,
 # what the caller declares the captain's answer does to the task, so a channel
 # can show that outcome and declare it as the close mode instead of asking.
@@ -107,24 +110,41 @@
 # ONE KEYED-ANSWER INTAKE, FED BY EVERY CHANNEL.
 # "A keyed answer resolves its matching captain-held task" is a single
 # capability, owned here and nowhere else. `answers` reads
-# `<task-id>\t<answer>\t<label>[\t<mode>]` lines on stdin and resolves each named
-# task through the very same `answer` path above, so every guard applies
-# identically no matter which channel the answer arrived on. The key IS the
-# task id - no identity arithmetic. The optional fourth field selects the close:
-# empty or `done` completes the task, `release` lifts the hold so held work
-# resumes, and `defer` records the answer without closing; anything else is
-# skipped. A fifth field supplies a deferral date; an absent date stays deferred
-# until `revisit`. A literal `later` from a channel that sends no mode, `done`,
-# or `release` is an undated deferral. A `release` line while the away-posture
-# record exists is reported as `refused:` under the same attended-only rule as
-# `answer --release` and feeds nothing. A key that names no task, a task that is
-# not held for the captain, or a task already closed is reported as `skipped:`
-# and feeds nothing. A replayed delivery whose answer digest and requested
+# `<task-id>\t<answer>\t<label>[\t<mode>[\t<date>[\t<answer id>]]]` lines on
+# stdin. A closing line resolves its task through the very same `answer` path
+# above, so every guard applies identically no matter which channel the answer
+# arrived on. The key IS the task id - no identity arithmetic. The optional
+# fourth field selects the result: empty or `done` completes the task, `release`
+# lifts the hold so held work resumes, and `defer` puts the call off without
+# closing it; anything else is skipped. A literal `later` from a channel that
+# sends no mode, `done`, or `release` is a deferral. A `release` line while the
+# away-posture record exists is reported as `refused:` under the same
+# attended-only rule as `answer --release` and feeds nothing. A key that names
+# no task, a task that is not held for the captain, or a task already closed is
+# reported as `skipped:` and feeds nothing. A replayed delivery whose answer digest and requested
 # close mode both match the newest record is reported `closed:` and is a no-op;
 # a mode mismatch is skipped. The command exits nonzero when any key was
-# skipped. `--source` is provenance text recorded in the
+# skipped or refused. `--source` is provenance text recorded in the
 # durable decision, never a behavior switch: this command has no per-channel
 # branch and no knowledge of chat, review decks, or any transport.
+#
+# A deferral keeps the call open: the captain's words, their source and the
+# answer's id go into the task body and the hold stays. With a date (the fifth
+# field, later than today in UTC, else `skipped:`) the call comes back on that
+# day; without one it waits for `revisit`, which puts it back among the live
+# questions and keeps the recorded answers. No command of this script other than
+# `answers` puts a call off.
+# The sixth field is the channel's own id for the answer: 1 to 128 characters
+# from A-Z a-z 0-9 . _ -, or the line is refused. A channel keeps the id when it
+# sends one answer again and makes a new one for each new answer; `done` and
+# `release` lines do not use it. An id already seen on the task changes nothing:
+# the line is `recorded:` while that answer still holds, `skipped: <task>
+# (changed since this answer)` once the call was revisited, asked anew, answered
+# or put off otherwise, and `skipped:` when the id came with another answer or
+# date. An id not seen before is a new answer and always applied, also with the
+# same words and date. The ids stay in the body through a revisit, a new
+# question and a new hold. Without an id, the answer's words and date identify
+# it. `recorded:` always means the call is put off that way now.
 # Legacy input: an optional positional origin (or a stored concrete-origin
 # binding) makes a key that names no task fall back to the old
 # `<origin>-decision-<key>` identity, so an in-flight pre-collapse channel
@@ -268,10 +288,12 @@
 # a released and re-held task opens and closes a distinct parent decision with
 # no new persisted state, and an exact retry republishes the same line, which
 # the channel deduplicates against that key's latest line, so a hold re-dated
-# back to an earlier `--until` is still delivered. A `hold --until` adds the
-# structured `[until=YYYY-MM-DD]` field to that line, which the parent watcher's
-# open-decision reminders read to keep the relayed key quiet until that date
-# (bin/fm-watch.sh open_decision_reminder_tick). A main home has no channel and
+# back to an earlier `--until` is still delivered. A deferral through `answers`
+# publishes `needs-decision` under the same key, naming the answer's source, and
+# `revisit` publishes the open question again; neither resolves the key. A date
+# adds the structured `[until=YYYY-MM-DD]` field to that line, which the parent
+# watcher's open-decision reminders read to keep the relayed key quiet until
+# that date (bin/fm-watch.sh open_decision_reminder_tick). A main home has no channel and
 # publishes nothing.
 # The hold or answer is already durable in the backlog, so a channel that
 # cannot be written is reported as `actionable:` on stderr rather than undoing

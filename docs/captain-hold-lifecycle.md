@@ -215,22 +215,19 @@ The [lifecycle policy](../.agents/skills/captain-hold-lifecycle/SKILL.md#policy)
 
 "A keyed answer resolves its matching captain-held task" is one capability with one owner.
 `answers` is its channel-agnostic entry point.
-It reads `<task-id>\t<answer>\t<label>[\t<mode>[\t<until>]]` lines and applies the mode to the named task.
+It reads `<task-id>\t<answer>\t<label>[\t<mode>[\t<date>[\t<answer id>]]]` lines and applies the mode to the named task.
 Every guard therefore applies identically no matter which channel the answer arrived on.
 
-The optional mode column carries a card-declared close:
+The optional mode column carries a card-declared result:
 
 | Mode | Effect |
 | --- | --- |
 | `done` (default) | Completes the task. |
 | `release` | Lifts the hold so held work resumes. |
-| `defer` | Records the answer and keeps the call deferred, optionally until the supplied date. |
+| `defer` | Puts the call off, until the date when there is one; the call stays open. |
 | Any other value | Skipped. |
 
-The `pending` command stores the current state and response digest in the task body.
-Exact replays do not add another answer; an older response does not replace a newer one.
-The intake treats a literal `later` from a channel that sends no mode, `done`, or `release` as an undated deferral.
-`revisit` returns a deferred call to the live queue while preserving its answer history and original hold identity.
+The intake treats a literal `later` from a channel that sends no mode, `done`, or `release` as a deferral.
 
 Each key is reported as follows:
 
@@ -239,9 +236,30 @@ Each key is reported as follows:
 | Names no task, names a task that is not captain-held, or names a task already closed | Reported as `skipped:` and feeds nothing. |
 | A replay whose answer and requested close mode match the newest record | An idempotent `closed:`. |
 | A replay with a mode mismatch | Skipped. |
+| Puts a call off | `recorded:` when the call is put off that way afterwards, otherwise `skipped:` with the reason. |
 
 The command exits nonzero when any key was skipped.
 `--source` is provenance text recorded in the durable decision, never a behavior switch, and the command carries no per-channel branch.
+
+### Putting a call off
+
+No command of the script other than `answers` puts a call off, and the script's help owns the field rules.
+The deferral is stored at the top of the task body: a state line directly under the hold-set stamp, then one line for each deferring answer with its id, and the captain's words with their source.
+
+| Event | What happens to the deferral |
+| --- | --- |
+| An answer with an id not seen before | Replaces it. |
+| A resend of an answer already seen | Nothing; the id decides, not the words and the date. |
+| `hold` repeated with the same reason under the same active hold | Kept, with its place in the body. |
+| Any other `hold` | Removed, so a new question and a new hold start open. |
+| `revisit` | Removed; the question is live again, and its age counts from that moment. |
+| The hold's date is lost or has come | The call is live. |
+
+The seen ids stay in the body through all of these, so a late resend of an old "later" never puts a newer question off.
+Body text cannot pass for a deferral on a new hold, because `hold` removes such a line there.
+
+What code cannot prove is that a `defer` line carries the captain's own word; the [lifecycle policy](../.agents/skills/captain-hold-lifecycle/SKILL.md#policy) owns that rule, and the recorded words and source are how a wrong deferral is found.
+In a secondmate home each deferral and each `revisit` also reaches the [parent channel](secondmate-parent-channel.md) under the hold's own key, never as a resolution.
 
 ### Source bindings
 
@@ -405,7 +423,7 @@ The first matching row in this order decides the bucket:
 | --- | --- | --- |
 | 1 | `blocked` | Any blocker is unresolved. |
 | 2 | `dated` | `hold_until` is in the future. |
-| 3 | `deferred` | The answer deferred the call without a date. |
+| 3 | `deferred` | The captain put the call off without a date. |
 | 4 | `aged` | An undated hold's hold-set timestamp is at least `FM_SNAPSHOT_UNDATED_HOLD_AGE_DAYS` old (default 14, floored elapsed days). |
 | 5 | `live` | None of the above. |
 
@@ -414,7 +432,7 @@ No captain hold can fall through them and none can match two, which is what keep
 
 Existing undated holds without a hold-set stamp fall back to the task's `since` date.
 That aging is a projection safety net only.
-Explicit deferrals are recorded by the lifecycle owner.
+A deferral the captain gave is [recorded by the `answers` intake](#putting-a-call-off).
 
 The fleet snapshot's secondmate-home summary classifies an actionable captain hold as `captain_decision`.
 It preserves every captain hold in the bounded queued inventory of the owning home.
@@ -444,7 +462,7 @@ Three accepted limits remain deliberate:
 - Cross-home summaries remain bounded by `FM_SNAPSHOT_SECONDMATE_DECISIONS` and `FM_SNAPSHOT_SECONDMATE_QUEUED`.
   A remote deferred hold beyond those bounds is not exported, so it can be neither gated nor revealed.
 
-Use the lifecycle owner's explicit deferral rather than relying on the projection safety net.
+[Put the call off](#putting-a-call-off) with the captain's answer rather than relying on the projection safety net.
 
 ### Recently Landed notes
 
@@ -587,6 +605,7 @@ The suite does not test the accepted merge-to-cleanup re-hold window or asynchro
 - Hold-set stamping precedes visible hold state, preserves an active lifecycle's timestamp, and resets after release.
 - Interrupted answer closure retains the stamp until close and restores resolution-first ordering on retry.
 - Deferral through `--until` leaves `captain_actionable` false until due.
+- `tests/fm-captain-hold-defer.test.sh` covers [putting a call off](#putting-a-call-off): answer ids, dates, repeated and changed holds, body text, the parent channel, and answers sent from chat.
 
 ### Legacy paths
 
@@ -693,7 +712,7 @@ Projection and decision-text rendering regressions live in three suites:
 The exact commands and their summarized outputs are recorded in the shipping PR's evidence.
 To refresh this record, run:
 
-- The four suites above: `tests/fm-captain-hold-lifecycle.test.sh`, `tests/fm-classify-decision-key.test.sh`, `tests/fm-fleet-snapshot-view.test.sh`, and `tests/fm-bearings-snapshot.test.sh`.
+- The suites above: `tests/fm-captain-hold-lifecycle.test.sh`, `tests/fm-captain-hold-defer.test.sh`, `tests/fm-classify-decision-key.test.sh`, `tests/fm-fleet-snapshot-view.test.sh`, and `tests/fm-bearings-snapshot.test.sh`.
 - `tests/fm-send-resolve-key.test.sh`, `tests/fm-bearings-board.test.sh`, `tests/fm-bearings-board-render.test.sh`, and `tests/fm-procevent.test.sh`.
 - `bin/fm-lint.sh`.
 
