@@ -155,6 +155,11 @@ expect_line 'skipped: dates (answer id w-c was already used for another answer)'
   'an id reused for other words was confirmed' "$home" dates later defer '' w-c
 expect_line 'skipped: dates (answer id w-c was already used for another answer)' \
   'an id reused for another date was confirmed' "$home" dates wait defer 2099-03-01 w-c
+expect_line 'skipped: dates (answer id w-c was already used for another answer)' \
+  'an id reused to release the call was accepted' "$home" dates go release '' w-c
+expect_line 'skipped: dates (answer id w-c was already used for another answer)' \
+  'an id reused to close the call was accepted' "$home" dates go 'done' '' w-c
+run_hold open dates || fail 'a reused answer id ended the call'
 [ "$(hold_until_of "$home" dates)" = 2099-01-01 ] || fail 'a reused answer id changed the call'
 pass 'an answer id used again for another answer is skipped'
 

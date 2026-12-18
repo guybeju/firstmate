@@ -136,8 +136,9 @@
 # `answers` puts a call off.
 # The sixth field is the channel's own id for the answer: 1 to 128 characters
 # from A-Z a-z 0-9 . _ -, or the line is refused. A channel keeps the id when it
-# sends one answer again and makes a new one for each new answer; `done` and
-# `release` lines do not use it. An id already seen on the task changes nothing:
+# sends one answer again and makes a new one for each new answer; a `done` or
+# `release` line records none, but is skipped when its id already put the call
+# off. An id already seen on the task changes nothing:
 # the line is `recorded:` while that answer still holds, `skipped: <task>
 # (changed since this answer)` once the call was revisited, asked anew, answered
 # or put off otherwise, and `skipped:` when the id came with another answer or
@@ -1688,6 +1689,10 @@ valid_answer_id() {  # <answer-id-or-empty>
   [ "${#1}" -le 128 ]
 }
 
+answer_id_reused() {  # <answer-id>
+  printf 'answer id %s was already used for another answer' "$1"
+}
+
 # The record of an answer already seen, or nothing. With an answer id, the id
 # alone decides; without one, the answer's words and date do.
 seen_answer_record() {  # <decoded-task-body> <answer-id-or-empty> <digest> <date-or-->
@@ -1744,7 +1749,7 @@ defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty> <source> <an
   body=$(decode_shown_value "$(show_field "$show" body)") || fail "could not decode the body of $id"
   seen=$(seen_answer_record "$body" "$answer_id" "$DECISION_DIGEST" "${until:--}")
   if [ -n "$seen" ]; then
-    [ "${seen#* }" = "${record#* }" ] || fail "answer id $answer_id was already used for another answer"
+    [ "${seen#* }" = "${record#* }" ] || fail "$(answer_id_reused "$answer_id")"
     answer_in_force "$show" "$seen" || fail "changed since this answer"
     [ -z "$until" ] || [[ "$until" > "$(utc_today)" ]] \
       || fail "its date has come; the call is open again"
@@ -2039,6 +2044,12 @@ command_answers() {
     state=$(show_field "$show" state)
     hold_kind=$(show_field_value "$show" hold_kind)
     body=$(show_field "$show" body)
+    if [ -n "$answer_id" ] \
+      && [ -n "$(seen_answer_record "$(decode_shown_value "$body")" "$answer_id" '' '')" ]; then
+      printf 'skipped: %s (%s)\n' "$id" "$(answer_id_reused "$answer_id")"
+      skipped=$((skipped + 1))
+      continue
+    fi
     recorded_digest=$(recorded_decision_digest "$body" || true)
     recorded_mode=$(recorded_resolution_mode "$body" || true)
     if body_has_resolution_record "$body" \
