@@ -1689,13 +1689,23 @@ validate_deferral_date() {  # <date>
   [[ "$1" > "$(utc_today)" ]] || fail "the date must be later than today (UTC): $1"
 }
 
+# Tell the parent home the state of a call that is still open: the same key as
+# its hold, and the date it waits for, if any.
+publish_open_call() {  # <task-id> <show-output> <note>
+  local occurrence
+  occurrence=$(( $(resolution_record_count "$(show_field "$2" body)") + 1 ))
+  publish_parent_hold "$1" "$occurrence" needs-decision "$3" "$(show_field_value "$2" hold_until)"
+}
+
 # Put a captain call off with the answer in DECISION_TEXT. Only `answers` calls
 # this, and no command of this script other than `answers` sets the deferral, so
 # a call is never put off without an answer on the intake.
-defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty>
-  local id=$1 until=$2 answer_id=$3 show body stamp record seen encoded tmp
+defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty> <source> <answer>
+  local id=$1 until=$2 answer_id=$3 show body stamp record seen encoded tmp note
   local -a until_args=()
   record="${answer_id:-(none)} $DECISION_DIGEST defer ${until:--}"
+  if [ -n "$until" ]; then note="until $until"; else note='with no date'; fi
+  note="deferred $note through $4: $5"
   acquire_task_control_lock "$id"
   task_show_or_fail "$id" "task $id is absent"
   body=$(decode_shown_value "$(show_field "$show" body)") || fail "could not decode the body of $id"
@@ -1705,6 +1715,9 @@ defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty>
     answer_in_force "$show" "$seen" || fail "changed since this answer"
     [ -z "$until" ] || [[ "$until" > "$(utc_today)" ]] \
       || fail "its date has come; the call is open again"
+    # Again, for a first delivery that stopped before its parent line; the
+    # channel drops the line when the parent already has it.
+    publish_open_call "$id" "$show" "$note"
     return 0
   fi
   [ "$(show_field "$show" state)" != "done" ] || fail "already closed"
@@ -1728,6 +1741,7 @@ defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty>
   rm -f -- "$tmp"
   task_show_or_fail "$id" "task $id disappeared while its answer was recorded"
   answer_in_force "$show" "$record" || fail "the answer was written but $id is not put off"
+  publish_open_call "$id" "$show" "$note"
 }
 
 command_revisit() {
@@ -1746,6 +1760,7 @@ command_revisit() {
   revisit_marker="Captain revisit digest: $digest"
   if [ -z "$(body_action_state "$body")" ]; then
     if [ -n "$digest" ] && printf '%s\n' "$body" | grep -Fx "$revisit_marker" >/dev/null; then
+      publish_open_call "$id" "$show" "$(decoded_hold_reason "$show")"
       printf 'revisited: %s\n' "$id"
       return 0
     fi
@@ -1762,6 +1777,8 @@ command_revisit() {
     fail "cannot record revisit for $id"
   fi
   rm -f -- "$tmp"
+  task_show_or_fail "$id" "task $id disappeared while it was revisited"
+  publish_open_call "$id" "$show" "$(decoded_hold_reason "$show")"
   printf 'revisited: %s\n' "$id"
 }
 
@@ -1968,7 +1985,7 @@ command_answers() {
       (
         trap captain_hold_cleanup EXIT
         load_decision "$tmp"
-        defer_answer "$id" "$until" "$answer_id"
+        defer_answer "$id" "$until" "$answer_id" "$source" "$answer"
       ) </dev/null >/dev/null 2>"$err" || defer_status=$?
       if [ "$defer_status" -eq 0 ]; then
         [ ! -s "$err" ] || cat "$err" >&2

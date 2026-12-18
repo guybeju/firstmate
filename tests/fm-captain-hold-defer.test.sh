@@ -270,3 +270,37 @@ assert_bucket live "$home" lost-date 'a repeated hold without the date left the 
 expect_line 'skipped: lost-date (changed since this answer)' 'a resend claimed a date the call no longer has' \
   "$home" lost-date wait defer 2099-01-01 w-1
 pass 'a deferral that lost its date is open again'
+
+# --- a second mate tells its parent home -----------------------------------
+
+parent="$TMP_ROOT/parent-home"
+mate="$TMP_ROOT/mate-home"
+for dir in "$parent" "$mate"; do
+  mkdir -p "$dir/data" "$dir/state" "$dir/config" "$dir/projects"
+  fm_test_tasks_toml "$dir/.tasks.toml"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+done
+printf 'sample-mate\n' > "$mate/.fm-secondmate-home"
+printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$parent" > "$mate/.fm-secondmate-parent"
+channel="$parent/state/sample-mate.status"
+parent_line() {  # <nth-last>
+  grep -F '[key=captain-hold-mate-call-1]' "$channel" | tail -n "$1" | head -1 | sed -E 's/ \[at=[0-9]+\]//'
+}
+parent_count() { grep -cF '[key=captain-hold-mate-call-1]' "$channel" || true; }
+ask_in "$mate" mate-call
+live_line=$(parent_line 1)
+expect_line 'recorded: mate-call' 'the mate deferral was not recorded' "$mate" mate-call wait defer '' w-1
+[ "$(parent_line 1)" = 'needs-decision [key=captain-hold-mate-call-1]: captain hold mate-call: deferred with no date through the test channel: wait' ] \
+  || fail "the parent did not hear of the undated deferral: $(cat "$channel")"
+[ "$(parent_count)" = 2 ] || fail "the deferral wrote more than one parent line: $(cat "$channel")"
+feed "$mate" mate-call wait defer '' w-1 >/dev/null || fail 'the resend was not confirmed'
+[ "$(parent_count)" = 2 ] || fail "a resend wrote another parent line: $(cat "$channel")"
+run_hold_in "$mate" revisit mate-call >/dev/null
+[ "$(parent_line 1)" = "$live_line" ] || fail "revisit did not tell the parent the call is open: $(cat "$channel")"
+expect_line 'recorded: mate-call' 'the repeated deferral was not recorded' "$mate" mate-call wait defer '' w-2
+[ "$(parent_count)" = 4 ] || fail "the same deferral after a revisit did not reach the parent: $(cat "$channel")"
+expect_line 'recorded: mate-call' 'the dated deferral was not recorded' "$mate" mate-call wait defer 2099-01-01 w-3
+[ "$(parent_line 1)" = 'needs-decision [key=captain-hold-mate-call-1] [until=2099-01-01]: captain hold mate-call: deferred until 2099-01-01 through the test channel: wait' ] \
+  || fail "the parent did not hear the date of the deferral: $(cat "$channel")"
+grep -F 'resolved [key=captain-hold-mate-call-1]' "$channel" >/dev/null && fail "a deferral closed the call in the parent: $(cat "$channel")"
+pass 'a second mate tells its parent home of each deferral and each return, and never closes the call'
