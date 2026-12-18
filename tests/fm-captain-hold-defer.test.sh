@@ -189,3 +189,74 @@ out=$(FM_CAPTAIN_HOLD_NOW=2099-06-01T00:00:00Z feed "$home" past wait defer 2099
 [ "$(printf '%s\n' "$out" | head -1)" = 'skipped: past (its date has come; the call is open again)' ] \
   || fail "a late resend was judged by its date instead of by its id: $out"
 pass 'a date that is not in the future is skipped, and a resend is recognised before its date'
+
+# --- what a repeated or changed hold does to a deferral --------------------
+
+ask_in "$home" repeat --on-answer release
+expect_line 'recorded: repeat' 'the deferral was not recorded' "$home" repeat wait defer '' w-1
+run_hold hold repeat --reason "$REASON" --on-answer release \
+  --option 'go=release' --option 'wait=later:14d' >/dev/null
+assert_bucket deferred "$home" repeat 'repeating the same question brought the call back'
+expect_line 'recorded: repeat' 'the answer in force was not confirmed after a repeated hold' \
+  "$home" repeat wait defer '' w-1
+run_hold revisit repeat >/dev/null || fail 'a deferral kept through a repeated hold could not be revisited'
+assert_bucket live "$home" repeat 'revisit did not bring back a deferral kept through a repeated hold'
+pass 'repeating the same question keeps its deferral'
+
+FM_CAPTAIN_HOLD_NOW=2020-01-01T00:00:00Z ask_in "$home" old-revisited --on-answer release
+expect_line 'recorded: old-revisited' 'the deferral was not recorded' "$home" old-revisited wait defer '' w-1
+run_hold revisit old-revisited >/dev/null
+run_hold hold old-revisited --reason "$REASON" --on-answer close >/dev/null
+got=$(FM_HOME="$home" "$ROOT/bin/fm-fleet-snapshot.sh" --json \
+  | jq -r '.backlog.records[] | select(.id == "old-revisited") | .hold_bucket')
+[ "$got" = live ] || fail "repeating the question aged a call the captain had just revisited: $got"
+pass 'repeating the question keeps a revisited call open'
+
+ask_in "$home" new-question
+expect_line 'recorded: new-question' 'the deferral was not recorded' "$home" new-question wait defer '' w-1
+run_hold hold new-question --reason "$OTHER_REASON" >/dev/null
+assert_bucket live "$home" new-question 'a different question started as deferred'
+expect_line 'skipped: new-question (changed since this answer)' 'a late resend answered the new question' \
+  "$home" new-question wait defer '' w-1
+assert_bucket live "$home" new-question 'a late resend of the old answer deferred the new question'
+expect_line 'recorded: new-question' 'the new question could not be put off' "$home" new-question wait defer '' w-2
+assert_bucket deferred "$home" new-question 'the new question was not put off by its own answer'
+pass 'a different question is open until its own answer, and an old answer cannot put it off'
+
+ask_in "$home" new-hold --on-answer release
+expect_line 'recorded: new-hold' 'the deferral was not recorded' "$home" new-hold wait defer '' w-1
+feed "$home" new-hold go release '' >/dev/null || fail 'go did not release the deferred call'
+run_hold hold new-hold --reason "$REASON" >/dev/null
+assert_bucket live "$home" new-hold 'a hold after a release started as deferred'
+expect_line 'skipped: new-hold (changed since this answer)' 'a late resend answered the new hold' \
+  "$home" new-hold wait defer '' w-1
+assert_bucket live "$home" new-hold 'a late resend of the old answer deferred the new hold'
+ask_in "$home" lifted
+expect_line 'recorded: lifted' 'the deferral was not recorded' "$home" lifted wait defer '' w-1
+(cd "$home" && tasks-axi unhold lifted >/dev/null)
+run_hold hold lifted --reason "$REASON" >/dev/null
+assert_bucket live "$home" lifted 'a hold lifted outside this script came back as deferred'
+pass 'a new hold starts open, whatever its body held before'
+
+# --- text in the body never puts a call off --------------------------------
+
+STATE_TEXT='Captain action state: defer -'
+(cd "$home" && tasks-axi add body-text 'Sample call body-text' --kind ship --repo sample --body "$STATE_TEXT" >/dev/null)
+run_hold hold body-text --reason "$REASON" >/dev/null
+assert_bucket live "$home" body-text 'body text put a new call off'
+(cd "$home" && tasks-axi add raw-hold 'Sample call raw-hold' --kind ship --repo sample --body "$STATE_TEXT" >/dev/null \
+  && tasks-axi hold raw-hold --reason 'Plain question?' --kind captain >/dev/null)
+run_hold hold raw-hold --reason 'Plain question?' >/dev/null
+assert_bucket live "$home" raw-hold 'body text put a call off when its first stamp was written'
+ask_in "$home" note-text
+run_hold bind note-source >/dev/null
+printf 'note-text\n' | run_hold reconcile-requests --source-id note-source --source 'the test channel' >/dev/null
+printf '%s\n' "$STATE_TEXT" > "$home/note.txt"
+run_hold reconcile note note-text --note-file "$home/note.txt" >/dev/null
+assert_bucket live "$home" note-text 'a reconcile note put the call off'
+run_hold hold note-text --reason "$REASON" >/dev/null
+assert_bucket live "$home" note-text 'a repeated hold after the note put the call off'
+out=$(run_hold revisit note-text 2>&1 || true)
+case "$out" in *'is not deferred'*) : ;; *) fail "revisit accepted a call that is not deferred: $out" ;; esac
+assert_bucket live "$home" note-text 'revisit put the call off'
+pass 'hold, revisit, reconcile and body text never put a call off'

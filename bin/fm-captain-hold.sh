@@ -882,6 +882,26 @@ body_hold_set_timestamp() {  # <decoded-task-body>
     | head -1
 }
 
+# The value of the deferral state line, or nothing. The line counts only as the
+# second non-blank line of a stamped body, the way bin/fm-fleet-snapshot.sh
+# reads it.
+body_action_state() {  # <decoded-task-body>
+  [ -n "$(body_hold_set_timestamp "$1")" ] || return 0
+  printf '%s\n' "$1" | awk -v prefix='Captain action state: ' '
+    { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+    $0 == "" { next }
+    ++seen == 2 { if (index($0, prefix) == 1) print substr($0, length(prefix) + 1); exit }'
+}
+
+# The body without its stamp line and without a deferral state under it.
+body_below_state() {  # <decoded-task-body>
+  printf '%s\n' "$1" | awk -v prefix='Captain action state: ' '
+    NR == 1 || below { if (NR > 1) print; next }
+    { line = $0; sub(/^[[:space:]]+/, "", line) }
+    line == "" || index(line, prefix) == 1 { next }
+    { below = 1; print }'
+}
+
 write_hold_set_stamp() {  # <task-id> <shown-body> <timestamp> <preserve-existing-0-or-1>
   local id=$1 body=$2 hold_set=$3 preserve=$4 existing new_body tmp
   body=$(decode_shown_value "$body") \
@@ -933,21 +953,24 @@ task_identity() {
   printf '%s' "$id"
 }
 
+# The deferral state and the revisit pair are read by their place under the
+# stamp, so the line goes below them.
 write_hold_line() {  # <task-id> <shown-body> <label> <value>
-  local id=$1 body=$2 label=$3 value=$4 stamp rest new_body tmp
+  local id=$1 body=$2 label=$3 value=$4 line='' new_body tmp
   body=$(decode_shown_value "$body") \
     || fail "could not decode the existing body for $id"
-  stamp=$(printf '%s\n' "$body" | sed -n 1p)
   [ -n "$(body_hold_set_timestamp "$body")" ] \
     || fail "task $id lost its hold-set stamp before its $label was recorded"
-  rest=$(printf '%s\n' "$body" | sed 1d \
+  [ -z "$value" ] || line="Captain hold $label: $value"
+  new_body=$(printf '%s\n' "$body" \
     | awk -v prefix="Captain hold $label: " 'index($0, prefix) != 1' \
-    | awk 'NF || started { started = 1; print }')
-  new_body=$stamp
-  [ -z "$value" ] || new_body=$(printf '%s\nCaptain hold %s: %s' "$stamp" "$label" "$value")
-  if [ -n "$rest" ]; then
-    new_body=$(printf '%s\n\n%s' "$new_body" "$rest")
-  fi
+    | FM_HOLD_LINE="$line" awk '
+      function place() { if (ENVIRON["FM_HOLD_LINE"] != "") print ENVIRON["FM_HOLD_LINE"]; placed = 1 }
+      NR == 1 || placed { print; next }
+      NF == 0 { next }
+      /^[[:space:]]*Captain (action state|revisit digest|revisit at): / { print; next }
+      { place(); print ""; print }
+      END { if (!placed) place() }')
   tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-captain-hold-line.XXXXXX") \
     || fail "cannot stage the hold $label"
   if ! printf '%s\n' "$new_body" > "$tmp"; then
@@ -958,6 +981,30 @@ write_hold_line() {  # <task-id> <shown-body> <label> <value>
     rm -f -- "$tmp"
     printf 'fm-captain-hold: could not record the hold %s on %s\n' "$label" "$id" >&2
     return 1
+  fi
+  rm -f -- "$tmp"
+}
+
+# The reason as the caller wrote it, whichever form the row stores.
+decoded_hold_reason() {  # <show-output>
+  jq -n --arg reason "$(show_field_value "$1" hold_reason)" '{records: [{hold_reason: $reason}]}' \
+    | fm_hold_reason_decode_stream json | jq -r '.records[0].hold_reason'
+}
+
+# A deferral belongs to the one question it answered. `hold` calls this unless
+# it repeats that question under the same active hold, so a line left from an
+# earlier call, or one that was ordinary text at the top of the body, never
+# puts the new call off.
+drop_action_state() {  # <task-id> <shown-body>
+  local id=$1 body tmp
+  body=$(decode_shown_value "$2") || fail "could not decode the existing body for $id"
+  [ -n "$(body_action_state "$body")" ] || return 0
+  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-captain-hold-state.XXXXXX") \
+    || fail "cannot stage the body of $id without its old deferral"
+  if ! printf '%s\n\n%s\n' "$(printf '%s\n' "$body" | sed -n 1p)" "$(body_below_state "$body")" > "$tmp" \
+    || ! tasks_axi update "$id" --body-file "$tmp" >/dev/null; then
+    rm -f -- "$tmp"
+    fail "could not remove the old deferral from $id"
   fi
   rm -f -- "$tmp"
 }
@@ -1217,6 +1264,7 @@ option_results_fit() {  # <recorded-value> <reason>
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on_answer='' show state existing_title body='' hold_kind hold_set occurrence
   local existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0
+  local same_question=0
   local option_results='' recorded_options=''
   local -a option_args=()
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
@@ -1270,6 +1318,10 @@ command_hold() {
     existing_held=$(show_field_value "$show" held)
     if [ "$existing_hold_kind" = captain ] && [ "$existing_held" = yes ]; then
       preserve_hold_set=1
+      if [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
+        && [ "$(decoded_hold_reason "$show")" = "$(printf '%s' "$reason")" ]; then
+        same_question=1
+      fi
     fi
     if [ -n "$title" ]; then
       existing_title=$(show_field_value "$show" title)
@@ -1313,6 +1365,7 @@ command_hold() {
   task_show_or_fail "$id" "task $id disappeared while recording its hold-set stamp"
   [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
     || fail "task $id did not retain its hold-set stamp"
+  [ "$same_question" = 1 ] || drop_action_state "$id" "$(show_field "$show" body)"
   if [ -n "$until" ]; then
     tasks_axi hold "$id" --reason "$stored_reason" --kind captain --until "$until" >/dev/null \
       || hold_status=$?
@@ -1585,26 +1638,6 @@ command_answer() {
 }
 
 # --- the one keyed-answer intake, and the source bindings that feed it --------
-
-# The value of the deferral state line, or nothing. The line counts only as the
-# second non-blank line of a stamped body, the way bin/fm-fleet-snapshot.sh
-# reads it.
-body_action_state() {  # <decoded-task-body>
-  [ -n "$(body_hold_set_timestamp "$1")" ] || return 0
-  printf '%s\n' "$1" | awk -v prefix='Captain action state: ' '
-    { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
-    $0 == "" { next }
-    ++seen == 2 { if (index($0, prefix) == 1) print substr($0, length(prefix) + 1); exit }'
-}
-
-# The body without its stamp line and without a deferral state under it.
-body_below_state() {  # <decoded-task-body>
-  printf '%s\n' "$1" | awk -v prefix='Captain action state: ' '
-    NR == 1 || below { if (NR > 1) print; next }
-    { line = $0; sub(/^[[:space:]]+/, "", line) }
-    line == "" || index(line, prefix) == 1 { next }
-    { below = 1; print }'
-}
 
 # Every deferring answer this body has seen, newest first, one
 # `<answer id> <digest> defer <date or ->` record per line, where the id is
