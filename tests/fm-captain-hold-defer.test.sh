@@ -260,3 +260,13 @@ out=$(run_hold revisit note-text 2>&1 || true)
 case "$out" in *'is not deferred'*) : ;; *) fail "revisit accepted a call that is not deferred: $out" ;; esac
 assert_bucket live "$home" note-text 'revisit put the call off'
 pass 'hold, revisit, reconcile and body text never put a call off'
+
+# --- a deferral that lost its date -----------------------------------------
+
+ask_in "$home" lost-date
+expect_line 'recorded: lost-date' 'the dated deferral was not recorded' "$home" lost-date wait defer 2099-01-01 w-1
+run_hold hold lost-date --reason "$REASON" >/dev/null
+assert_bucket live "$home" lost-date 'a repeated hold without the date left the call put off for ever'
+expect_line 'skipped: lost-date (changed since this answer)' 'a resend claimed a date the call no longer has' \
+  "$home" lost-date wait defer 2099-01-01 w-1
+pass 'a deferral that lost its date is open again'

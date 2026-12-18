@@ -550,7 +550,7 @@ backlog_json() (  # [<backlog-path>] - defaults to this home's $BACKLOG
         if (.body_lines | length) > 0 then
           .hold_set = cap(.body_lines[0]; "^Captain hold set:[[:space:]]*(?<v>[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?)$")
           | .action_state = (if .hold_set == null then null
-              else cap(.body_lines[1] // ""; "^Captain action state: (?<v>defer) (?:-|[0-9]{4}-[0-9]{2}-[0-9]{2})$") end)
+              else cap(.body_lines[1] // ""; "^Captain action state: (?<v>defer) -$") end)
           | .revisit_at = (
               (if (.body_lines[1] // "" | startswith("Captain revisit digest: ")) then .body_lines[2]
                else "" end
