@@ -63,3 +63,56 @@ run_hold open release-later || fail 'release-mode later answer released its call
 snapshot=$(FM_HOME="$home" "$ROOT/bin/fm-fleet-snapshot.sh" --json)
 printf '%s' "$snapshot" | jq -e '.backlog.records[] | select(.id == "release-later") | .hold_bucket == "deferred"' >/dev/null || fail 'release-mode later answer was not deferred'
 pass 'a release-mode later answer cannot release the hold'
+
+# --- helpers for the cases below --------------------------------------------
+
+REASON=$'Dispatch the sample work now?\n選項：go | wait'
+OTHER_REASON=$'Pick the release window?\n選項：go | wait'
+
+bucket_of() {  # <home> <task-id>
+  FM_HOME="$1" FM_SNAPSHOT_UNDATED_HOLD_AGE_DAYS=9999 "$ROOT/bin/fm-fleet-snapshot.sh" --json \
+    | jq -r --arg id "$2" '.backlog.records[] | select(.id == $id) | .hold_bucket'
+}
+hold_until_of() {  # <home> <task-id>
+  (cd "$1" && tasks-axi show "$2" --full) | sed -n 's/^  hold_until: //p' | tr -d '"'
+}
+ask_in() {  # <home> <task-id> [hold args...]
+  local ask_home=$1 ask_id=$2
+  shift 2
+  run_hold_in "$ask_home" hold "$ask_id" --title "Sample call $ask_id" --reason "$REASON" "$@" >/dev/null
+}
+run_hold_in() {  # <home> <command args...>
+  local in_home=$1
+  shift
+  FM_HOME="$in_home" FM_STATE_OVERRIDE="$in_home/state" FM_DATA_OVERRIDE="$in_home/data" \
+    FM_CONFIG_OVERRIDE="$in_home/config" "$ROOT/bin/fm-captain-hold.sh" "$@"
+}
+# Feed one answer line; prints the intake's output and returns its status.
+feed() {  # <home> <task-id> <answer> <mode> <date> [answer-id]
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$3" "$4" "$5" "${6:-}" \
+    | run_hold_in "$1" answers --source "the test channel"
+}
+expect_line() {  # <expected-first-line> <message> <feed args...>
+  local expected=$1 message=$2 out
+  shift 2
+  out=$(feed "$@" 2>/dev/null || true)
+  [ "$(printf '%s\n' "$out" | head -1)" = "$expected" ] \
+    || fail "$message: expected '$expected', got '$out'"
+}
+assert_bucket() {  # <expected> <home> <task-id> <message>
+  local got
+  got=$(bucket_of "$2" "$3")
+  [ "$got" = "$1" ] || fail "$4: expected $1, got $got"
+}
+
+# --- no command besides answers puts a call off ----------------------------
+
+ask_in "$home" no-pending
+printf 'an agent decided this\n' > "$home/words.txt"
+before=$(show_task no-pending)
+rc=0
+run_hold pending no-pending --decision-file "$home/words.txt" --mode defer >/dev/null 2>&1 || rc=$?
+[ "$rc" = 2 ] || fail "pending was not refused as an unknown command (rc=$rc)"
+[ "$(show_task no-pending)" = "$before" ] || fail 'the refused pending command changed the task'
+assert_bucket live "$home" no-pending 'the refused pending command put the call off'
+pass 'pending is an unknown command and changes nothing'
