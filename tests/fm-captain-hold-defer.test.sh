@@ -304,3 +304,32 @@ expect_line 'recorded: mate-call' 'the dated deferral was not recorded' "$mate" 
   || fail "the parent did not hear the date of the deferral: $(cat "$channel")"
 grep -F 'resolved [key=captain-hold-mate-call-1]' "$channel" >/dev/null && fail "a deferral closed the call in the parent: $(cat "$channel")"
 pass 'a second mate tells its parent home of each deferral and each return, and never closes the call'
+
+# --- each answer sent from chat is a new answer ----------------------------
+
+fakebin=$(fm_fakebin "$home")
+fm_fake_exit0 "$fakebin" treehouse no-mistakes gh gh-axi
+cat > "$fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+  display-message)
+    case "$*" in *cursor_y*) printf '1\n' ;; *) printf 'fakepane\n' ;; esac ;;
+  capture-pane) printf '╭────╮\n│    │\n╰────╯\n' ;;
+esac
+SH
+chmod +x "$fakebin/tmux"
+fm_write_meta "$home/state/chat-worker.meta" "window=firstmate:fm-chat-worker" \
+  "worktree=$home/projects/missing-chat-worker" "project=$home/projects/sample" \
+  "harness=codex" "kind=ship" "mode=ship" "spawn_gen=fixture-chat-worker"
+send_later() {
+  env PATH="$fakebin:$PATH" FM_ROOT_OVERRIDE="$home" FM_HOME="$home" \
+    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_SEND_SETTLE=0 \
+    "$ROOT/bin/fm-send.sh" chat-worker --resolve-key chat-call later >/dev/null 2>&1
+}
+ask_in "$home" chat-call --origin chat-worker
+send_later || fail 'a "later" sent from chat was refused'
+assert_bucket deferred "$home" chat-call 'a "later" sent from chat did not put the call off'
+run_hold revisit chat-call >/dev/null
+send_later || fail 'a second "later" from chat was taken for a resend'
+assert_bucket deferred "$home" chat-call 'a second "later" from chat did not put the call off again'
+pass 'the same answer sent from chat twice is two answers'
