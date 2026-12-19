@@ -22,8 +22,9 @@
 # Usage:
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
-#     [--on-answer close|release]
+#     [--on-answer close|release] [--option '<option>=close|release|later:<days>d']...
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
+#   fm-captain-hold.sh revisit <task-id>
 #   fm-captain-hold.sh pr-policy <task-id> <PR-url> <merged|closed|terminal> <close|release>
 #   fm-captain-hold.sh settle-pr <task-id> <PR-url>
 #   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance>   (keyed answers on stdin)
@@ -56,15 +57,31 @@
 # `complete` and `verify` check. The reason may hold parentheses and line breaks:
 # tasks-axi refuses them, so `hold` escapes them where it writes the reason and
 # readers decode them (bin/fm-hold-reason-lib.sh owns the encoding).
-# `--until` records the captain's own deferral date through `tasks-axi hold
-# --until`, so a "revisit later" answer is stored as a date instead of a live
-# card.
+# `--until` holds the task with a date through `tasks-axi hold --until`, so a
+# question that is not due yet is stored as a date instead of a live card.
+# Repeating an active hold with the same reason keeps a deferral the captain
+# gave through `answers`; any other hold removes it, so a new question or a new
+# hold always starts open. A repeat without --until drops a date, and a call
+# whose deferral lost its date is open again.
 # `--on-answer` records, on a `Captain hold on answer: close|release` body line,
 # what the caller declares the captain's answer does to the task, so a channel
 # can show that outcome and declare it as the close mode instead of asking.
 # `close` is for a task that holds only the decision, `release` for one that
 # still gates unfinished work. Repeating an active hold without the flag keeps
 # the record; a new hold lifecycle without it drops a previous call's record.
+# `--option '<option>=<result>'`, given once for every option the reason's
+# last line offers after the option marker (split on ` | `, the board's own
+# parse; see OPTION_RESULTS_JQ_DEFS),
+# records what picking that option should do, on one
+# `Captain hold option results:` body line holding a JSON array of
+# {"option","result"} in the card's option order. A result is `close`,
+# `release`, or `later:<days>d` (1 to 90 days), meaning a deferral to that many
+# days after the answer. A missing, repeated, or unknown option, a bad result,
+# or a reason with no options is refused before anything is written. The line
+# is only a record: a channel may read it to choose the mode it sends, and
+# `answers` does not read it. Repeating a hold without the flag keeps the
+# record only while the same lifecycle still shows the same options; otherwise
+# it is dropped.
 #
 # `answer` records the captain's exact words and resolves the call in the same
 # act. It requires a non-empty captain decision file of at most 8192 bytes and
@@ -93,21 +110,42 @@
 # ONE KEYED-ANSWER INTAKE, FED BY EVERY CHANNEL.
 # "A keyed answer resolves its matching captain-held task" is a single
 # capability, owned here and nowhere else. `answers` reads
-# `<task-id>\t<answer>\t<label>[\t<mode>]` lines on stdin and resolves each named
-# task through the very same `answer` path above, so every guard applies
-# identically no matter which channel the answer arrived on. The key IS the
-# task id - no identity arithmetic. The optional fourth field selects the close:
-# empty or `done` completes the task, `release` lifts the hold so held work
-# resumes; anything else is skipped. A `release` line while the away-posture
-# record exists is reported as `refused:` under the same attended-only rule as
-# `answer --release` and feeds nothing. A key that names no task, a task that is
-# not held for the captain, or a task already closed is reported as `skipped:`
-# and feeds nothing. A replayed delivery whose answer digest and requested
+# `<task-id>\t<answer>\t<label>[\t<mode>[\t<date>[\t<answer id>]]]` lines on
+# stdin. A closing line resolves its task through the very same `answer` path
+# above, so every guard applies identically no matter which channel the answer
+# arrived on. The key IS the task id - no identity arithmetic. The optional
+# fourth field selects the result: empty or `done` completes the task, `release`
+# lifts the hold so held work resumes, and `defer` puts the call off without
+# closing it; anything else is skipped. A literal `later` from a channel that
+# sends no mode, `done`, or `release` is a deferral. A `release` line while the
+# away-posture record exists is reported as `refused:` under the same
+# attended-only rule as `answer --release` and feeds nothing. A key that names
+# no task, a task that is not held for the captain, or a task already closed is
+# reported as `skipped:` and feeds nothing. A replayed delivery whose answer digest and requested
 # close mode both match the newest record is reported `closed:` and is a no-op;
 # a mode mismatch is skipped. The command exits nonzero when any key was
-# skipped. `--source` is provenance text recorded in the
+# skipped or refused. `--source` is provenance text recorded in the
 # durable decision, never a behavior switch: this command has no per-channel
 # branch and no knowledge of chat, review decks, or any transport.
+#
+# A deferral keeps the call open: the captain's words, their source and the
+# answer's id go into the task body and the hold stays. With a date (the fifth
+# field, later than today in UTC, else `skipped:`) the call comes back on that
+# day; without one it waits for `revisit`, which puts it back among the live
+# questions and keeps the recorded answers. No command of this script other than
+# `answers` puts a call off.
+# The sixth field is the channel's own id for the answer: 1 to 128 characters
+# from A-Z a-z 0-9 . _ -, or the line is refused. A channel keeps the id when it
+# sends one answer again and makes a new one for each new answer; a `done` or
+# `release` line records none, but is skipped when its id already put the call
+# off. An id already seen on the task changes nothing:
+# the line is `recorded:` while that answer still holds, `skipped: <task>
+# (changed since this answer)` once the call was revisited, asked anew, answered
+# or put off otherwise, and `skipped:` when the id came with another answer or
+# date. An id not seen before is a new answer and always applied, also with the
+# same words and date. The ids stay in the body through a revisit, a new
+# question and a new hold. Without an id, the answer's words and date identify
+# it. `recorded:` always means the call is put off that way now.
 # Legacy input: an optional positional origin (or a stored concrete-origin
 # binding) makes a key that names no task fall back to the old
 # `<origin>-decision-<key>` identity, so an in-flight pre-collapse channel
@@ -251,10 +289,12 @@
 # a released and re-held task opens and closes a distinct parent decision with
 # no new persisted state, and an exact retry republishes the same line, which
 # the channel deduplicates against that key's latest line, so a hold re-dated
-# back to an earlier `--until` is still delivered. A `hold --until` adds the
-# structured `[until=YYYY-MM-DD]` field to that line, which the parent watcher's
-# open-decision reminders read to keep the relayed key quiet until that date
-# (bin/fm-watch.sh open_decision_reminder_tick). A main home has no channel and
+# back to an earlier `--until` is still delivered. A deferral through `answers`
+# publishes `needs-decision` under the same key, naming the answer's source, and
+# `revisit` publishes the open question again; neither resolves the key. A date
+# adds the structured `[until=YYYY-MM-DD]` field to that line, which the parent
+# watcher's open-decision reminders read to keep the relayed key quiet until
+# that date (bin/fm-watch.sh open_decision_reminder_tick). A main home has no channel and
 # publishes nothing.
 # The hold or answer is already durable in the backlog, so a channel that
 # cannot be written is reported as `actionable:` on stderr rather than undoing
@@ -865,6 +905,35 @@ body_hold_set_timestamp() {  # <decoded-task-body>
     | head -1
 }
 
+# The value of the deferral state line, or nothing. The line counts only as the
+# second non-blank line of a stamped body, the way bin/fm-fleet-snapshot.sh
+# reads it.
+body_action_state() {  # <decoded-task-body>
+  [ -n "$(body_hold_set_timestamp "$1")" ] || return 0
+  printf '%s\n' "$1" | awk -v prefix='Captain action state: ' '
+    { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+    $0 == "" { next }
+    ++seen == 2 { if (index($0, prefix) == 1) print substr($0, length(prefix) + 1); exit }'
+}
+
+# The body without its stamp line and without a deferral state under it.
+body_below_state() {  # <decoded-task-body>
+  printf '%s\n' "$1" | awk -v prefix='Captain action state: ' '
+    NR == 1 || below { if (NR > 1) print; next }
+    { line = $0; sub(/^[[:space:]]+/, "", line) }
+    line == "" || index(line, prefix) == 1 { next }
+    { below = 1; print }'
+}
+
+# Every deferring answer this body has seen, newest first, one
+# `<answer id> <digest> defer <date or ->` record per line, where the id is
+# `(none)` for an answer that came without one. The records
+# stay through a revisit, a new question and a new hold, so a late resend is
+# recognised whatever happened to the call since.
+answer_records() {  # <decoded-task-body>
+  printf '%s\n' "$1" | sed -n 's/^Captain answer id: //p'
+}
+
 write_hold_set_stamp() {  # <task-id> <shown-body> <timestamp> <preserve-existing-0-or-1>
   local id=$1 body=$2 hold_set=$3 preserve=$4 existing new_body tmp
   body=$(decode_shown_value "$body") \
@@ -916,21 +985,24 @@ task_identity() {
   printf '%s' "$id"
 }
 
+# The deferral state and the revisit pair are read by their place under the
+# stamp, so the line goes below them.
 write_hold_line() {  # <task-id> <shown-body> <label> <value>
-  local id=$1 body=$2 label=$3 value=$4 stamp rest new_body tmp
+  local id=$1 body=$2 label=$3 value=$4 line='' new_body tmp
   body=$(decode_shown_value "$body") \
     || fail "could not decode the existing body for $id"
-  stamp=$(printf '%s\n' "$body" | sed -n 1p)
   [ -n "$(body_hold_set_timestamp "$body")" ] \
     || fail "task $id lost its hold-set stamp before its $label was recorded"
-  rest=$(printf '%s\n' "$body" | sed 1d \
+  [ -z "$value" ] || line="Captain hold $label: $value"
+  new_body=$(printf '%s\n' "$body" \
     | awk -v prefix="Captain hold $label: " 'index($0, prefix) != 1' \
-    | awk 'NF || started { started = 1; print }')
-  new_body=$stamp
-  [ -z "$value" ] || new_body=$(printf '%s\nCaptain hold %s: %s' "$stamp" "$label" "$value")
-  if [ -n "$rest" ]; then
-    new_body=$(printf '%s\n\n%s' "$new_body" "$rest")
-  fi
+    | FM_HOLD_LINE="$line" awk '
+      function place() { if (ENVIRON["FM_HOLD_LINE"] != "") print ENVIRON["FM_HOLD_LINE"]; placed = 1 }
+      NR == 1 || placed { print; next }
+      NF == 0 { next }
+      /^[[:space:]]*Captain (action state|revisit digest|revisit at): / { print; next }
+      { place(); print ""; print }
+      END { if (!placed) place() }')
   tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-captain-hold-line.XXXXXX") \
     || fail "cannot stage the hold $label"
   if ! printf '%s\n' "$new_body" > "$tmp"; then
@@ -943,6 +1015,41 @@ write_hold_line() {  # <task-id> <shown-body> <label> <value>
     return 1
   fi
   rm -f -- "$tmp"
+}
+
+# The reason as the caller wrote it, whichever form the row stores.
+decoded_hold_reason() {  # <show-output>
+  jq -n --arg reason "$(show_field_value "$1" hold_reason)" '{records: [{hold_reason: $reason}]}' \
+    | fm_hold_reason_decode_stream json | jq -r '.records[0].hold_reason'
+}
+
+# End a deferral: the state line goes, and the age of the open question counts
+# from now, because the time it was put off is not time the captain left it.
+end_deferral() {  # <task-id> <decoded-body> [tasks-axi update args...]
+  local id=$1 body=$2 digest stamp tmp
+  shift 2
+  stamp=$(body_hold_set_timestamp "$body")
+  digest=$(answer_records "$body" | awk 'NR == 1 { print $2 }')
+  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-captain-hold-state.XXXXXX") \
+    || fail "cannot stage the end of the deferral of $id"
+  if ! printf 'Captain hold set: %s\nCaptain revisit digest: %s\nCaptain revisit at: %s; held %s\n\n%s\n' \
+      "$stamp" "${digest:--}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$stamp" \
+      "$(body_below_state "$body")" > "$tmp" \
+    || ! tasks_axi update "$id" --body-file "$tmp" "$@" >/dev/null; then
+    rm -f -- "$tmp"
+    fail "could not end the deferral of $id"
+  fi
+  rm -f -- "$tmp"
+}
+
+# A deferral belongs to the one question it answered. `hold` calls this unless
+# it repeats that question under the same active hold, so a line left from an
+# earlier call, or one that was ordinary text at the top of the body, never
+# puts the new call off.
+drop_action_state() {  # <task-id> <shown-body>
+  local body
+  body=$(decode_shown_value "$2") || fail "could not decode the existing body for $1"
+  [ -z "$(body_action_state "$body")" ] || end_deferral "$1" "$body"
 }
 
 # Best-effort restoration removes a refused hold attempt's stamp while
@@ -1145,9 +1252,64 @@ verify_entry_durable() {  # <origin-or-empty> <entry>; prints "<id> <how> <origi
   printf '%s %s %s\n' "$id" "$how" "$origin_state"
 }
 
+# The options a hold reason offers, as the board reads them: what follows the
+# last option marker (U+9078 U+9805 U+FF1A) on the reason's last line, split
+# on " | " and trimmed; none unless there are at least two and none is empty.
+# shellcheck disable=SC2016  # jq program text; its $names are jq variables.
+OPTION_RESULTS_JQ_DEFS='
+  def marker: "\u9078\u9805\uff1a";
+  def card_options($reason):
+    ($reason | sub("\\s+$"; "") | split("\n") | last // "" | split(marker)) as $parts
+    | if ($parts | length) < 2 then []
+      else ($parts | last | split(" | ") | map(sub("^\\s+"; "") | sub("\\s+$"; ""))) as $o
+        | if ($o | length) >= 2 and all($o[]; . != "") then $o else [] end
+      end;
+'
+
+# Print the `Captain hold option results:` value for --option arguments, or
+# fail naming the first problem.
+option_results_record() {  # <reason> <option=result>...
+  local reason=$1 out
+  shift
+  out=$(jq -nr --arg reason "$reason" "$OPTION_RESULTS_JQ_DEFS"'
+    card_options($reason) as $opts
+    | [$ARGS.positional[] | (capture("^(?<option>.+)=(?<result>[^=]*)$") // {bad: .})] as $given
+    | if ($opts | length) == 0 then
+        "!--option needs options on the card: end the reason with a line " + marker + "A | B"
+      elif any($given[]; has("bad")) then
+        "!--option must be <option>=<result>: " + ($given | map(select(has("bad")))[0].bad)
+      elif any($given[]; .result | test("^(close|release|later:([1-9]|[1-8][0-9]|90)d)$") | not) then
+        "!--option result must be close, release or later:<1-90>d: "
+          + ($given | map(select(.result | test("^(close|release|later:([1-9]|[1-8][0-9]|90)d)$") | not))[0] | .option + "=" + .result)
+      elif any($given[]; .option as $o | $opts | index([$o]) | not) then
+        "!--option names no option on the card (" + marker + ($opts | join(" | ")) + "): "
+          + ($given | map(select(.option as $o | $opts | index([$o]) | not))[0].option)
+      elif ($given | map(.option) | unique | length) != ($given | length) then
+        "!--option gives one option twice"
+      elif ($given | length) != ($opts | length) then
+        "!--option needs a result for every option on the card (" + marker + ($opts | join(" | ")) + ")"
+      else
+        [$opts[] as $o | $given[] | select(.option == $o)] | tojson
+      end' --args "$@") || fail "could not read the --option results"
+  case "$out" in
+    '!'*) fail "${out#!}" ;;
+  esac
+  printf '%s\n' "$out"
+}
+
+# True when a recorded option-results value covers exactly the options this
+# reason offers, in the same order.
+option_results_fit() {  # <recorded-value> <reason>
+  jq -en --arg recorded "$1" --arg reason "$2" "$OPTION_RESULTS_JQ_DEFS"'
+    (try ($recorded | fromjson | map(.option)) catch null) == card_options($reason)' >/dev/null
+}
+
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' on_answer='' show state existing_title body='' hold_kind hold_set occurrence
   local existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0
+  local same_question=0
+  local option_results='' recorded_options=''
+  local -a option_args=()
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1158,6 +1320,7 @@ command_hold() {
       --origin) shift; origin=${1:-} ;;
       --until) shift; until=${1:-} ;;
       --on-answer) shift; on_answer=${1:-} ;;
+      --option) shift; option_args+=("${1:-}") ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -1168,6 +1331,9 @@ command_hold() {
     *) fail "--on-answer must be close or release: $on_answer" ;;
   esac
   [ -n "$reason" ] || fail "reason must not be empty"
+  if [ "${#option_args[@]}" -gt 0 ]; then
+    option_results=$(option_results_record "$reason" "${option_args[@]}") || exit $?
+  fi
   # bin/fm-hold-reason-lib.sh owns the storage constraint and reversible encoding.
   stored_reason=$(fm_hold_reason_encode "$reason") || fail "could not encode the hold reason"
   if [ -n "$origin" ]; then
@@ -1195,6 +1361,10 @@ command_hold() {
     existing_held=$(show_field_value "$show" held)
     if [ "$existing_hold_kind" = captain ] && [ "$existing_held" = yes ]; then
       preserve_hold_set=1
+      if [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
+        && [ "$(decoded_hold_reason "$show")" = "$(printf '%s' "$reason")" ]; then
+        same_question=1
+      fi
     fi
     if [ -n "$title" ]; then
       existing_title=$(show_field_value "$show" title)
@@ -1238,6 +1408,7 @@ command_hold() {
   task_show_or_fail "$id" "task $id disappeared while recording its hold-set stamp"
   [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
     || fail "task $id did not retain its hold-set stamp"
+  [ "$same_question" = 1 ] || drop_action_state "$id" "$(show_field "$show" body)"
   if [ -n "$until" ]; then
     tasks_axi hold "$id" --reason "$stored_reason" --kind captain --until "$until" >/dev/null \
       || hold_status=$?
@@ -1266,6 +1437,17 @@ command_hold() {
   if [ -n "$on_answer" ] || { [ "$preserve_hold_set" = 0 ] \
     && show_field_value "$show" body | grep -q '^Captain hold on answer: '; }; then
     write_hold_line "$id" "$(show_field "$show" body)" 'on answer' "$on_answer" || exit $?
+    task_show_or_fail "$id" "task $id disappeared while recording its answer outcome"
+  fi
+  if [ -n "$option_results" ]; then
+    write_hold_line "$id" "$(show_field "$show" body)" 'option results' "$option_results" || exit $?
+  else
+    recorded_options=$(show_field_value "$show" body \
+      | sed -n 's/^Captain hold option results: //p' | head -1)
+    if [ -n "$recorded_options" ] && { [ "$preserve_hold_set" = 0 ] \
+      || ! option_results_fit "$recorded_options" "$reason"; }; then
+      write_hold_line "$id" "$(show_field "$show" body)" 'option results' '' || exit $?
+    fi
   fi
   printf '%s\n' "$id"
 }
@@ -1500,6 +1682,134 @@ command_answer() {
 
 # --- the one keyed-answer intake, and the source bindings that feed it --------
 
+# An empty id means the channel sent none.
+valid_answer_id() {  # <answer-id-or-empty>
+  local LC_ALL=C
+  case "$1" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+  [ "${#1}" -le 128 ]
+}
+
+answer_id_reused() {  # <answer-id>
+  printf 'answer id %s was already used for another answer' "$1"
+}
+
+# The record of an answer already seen, or nothing. With an answer id, the id
+# alone decides; without one, the answer's words and date do.
+seen_answer_record() {  # <decoded-task-body> <answer-id-or-empty> <digest> <date-or-->
+  answer_records "$1" | awk -v id="$2" -v digest="$3" -v day="$4" '
+    (id != "" && $1 == id) || (id == "" && $2 == digest && $4 == day) { print; exit }'
+}
+
+# True while the call in `show` is put off by exactly this recorded answer: it
+# is the newest one, its state line stands, and the hold carries its date.
+answer_in_force() {  # <show-output> <answer-record>
+  local body day=${2##* }
+  [ "$(show_field "$1" state)" != "done" ] || return 1
+  [ "$(show_field_value "$1" hold_kind)" = captain ] || return 1
+  body=$(decode_shown_value "$(show_field "$1" body)") || return 1
+  [ "$(answer_records "$body" | head -1)" = "$2" ] || return 1
+  [ "$(body_action_state "$body")" = "defer $day" ] || return 1
+  [ "$day" != - ] || day=''
+  [ "$(show_field_value "$1" hold_until)" = "$day" ]
+}
+
+# Today's UTC date, from the same clock override as the hold-set stamp.
+utc_today() {
+  local now=${FM_CAPTAIN_HOLD_NOW:-}
+  [ -n "$now" ] || now=$(date -u +%Y-%m-%d)
+  printf '%s\n' "${now%%T*}"
+}
+
+validate_deferral_date() {  # <date>
+  jq -en --arg date "$1" \
+    'try ((($date + "T00:00:00Z") | fromdateiso8601 | strftime("%Y-%m-%d")) == $date) catch false' >/dev/null \
+    || fail "not a calendar date: $1"
+  [[ "$1" > "$(utc_today)" ]] || fail "the date must be later than today (UTC): $1"
+}
+
+# Tell the parent home the state of a call that is still open: the same key as
+# its hold, and the date it waits for, if any.
+publish_open_call() {  # <task-id> <show-output> <note>
+  local occurrence
+  occurrence=$(( $(resolution_record_count "$(show_field "$2" body)") + 1 ))
+  publish_parent_hold "$1" "$occurrence" needs-decision "$3" "$(show_field_value "$2" hold_until)"
+}
+
+# Put a captain call off with the answer in DECISION_TEXT. Only `answers` calls
+# this, and no command of this script other than `answers` sets the deferral, so
+# a call is never put off without an answer on the intake.
+defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty> <source> <answer>
+  local id=$1 until=$2 answer_id=$3 show body stamp record seen encoded tmp note
+  local -a until_args=()
+  record="${answer_id:-(none)} $DECISION_DIGEST defer ${until:--}"
+  if [ -n "$until" ]; then note="until $until"; else note='with no date'; fi
+  note="deferred $note through $4: $5"
+  acquire_task_control_lock "$id"
+  task_show_or_fail "$id" "task $id is absent"
+  body=$(decode_shown_value "$(show_field "$show" body)") || fail "could not decode the body of $id"
+  seen=$(seen_answer_record "$body" "$answer_id" "$DECISION_DIGEST" "${until:--}")
+  if [ -n "$seen" ]; then
+    [ "${seen#* }" = "${record#* }" ] || fail "$(answer_id_reused "$answer_id")"
+    answer_in_force "$show" "$seen" || fail "changed since this answer"
+    [ -z "$until" ] || [[ "$until" > "$(utc_today)" ]] \
+      || fail "its date has come; the call is open again"
+    # Again, for a first delivery that stopped before its parent line; the
+    # channel drops the line when the parent already has it.
+    publish_open_call "$id" "$show" "$note"
+    return 0
+  fi
+  [ "$(show_field "$show" state)" != "done" ] || fail "already closed"
+  [ "$(show_field_value "$show" hold_kind)" = captain ] || fail "not held for the captain"
+  [ -z "$until" ] || validate_deferral_date "$until"
+  stamp=$(body_hold_set_timestamp "$body")
+  [ -n "$stamp" ] || fail "task $id has no hold timestamp"
+  encoded=$(printf '%s' "$DECISION_TEXT" | jq -Rs .) || fail "cannot encode the answer"
+  # The date first: an interruption before the record leaves a resend that is
+  # still applied in full, never a record of an answer that did not take.
+  [ -z "$until" ] || until_args=(--until "$until")
+  tasks_axi hold "$id" --reason "$(show_field_value "$show" hold_reason)" --kind captain \
+    ${until_args[@]+"${until_args[@]}"} >/dev/null || fail "cannot set the date of $id"
+  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-defer.XXXXXX") || fail "cannot stage the answer"
+  if ! printf 'Captain hold set: %s\nCaptain action state: defer %s\nCaptain answer id: %s\nCaptain response JSON: %s\n\n%s\n' \
+      "$stamp" "${until:--}" "$record" "$encoded" "$(body_below_state "$body")" > "$tmp" \
+    || ! tasks_axi update "$id" --body-file "$tmp" --archive-body >/dev/null; then
+    rm -f -- "$tmp"
+    fail "cannot record the answer on $id"
+  fi
+  rm -f -- "$tmp"
+  task_show_or_fail "$id" "task $id disappeared while its answer was recorded"
+  answer_in_force "$show" "$record" || fail "the answer was written but $id is not put off"
+  publish_open_call "$id" "$show" "$note"
+}
+
+command_revisit() {
+  local id=${1:-} show body digest
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  validate_slug task-id "$id"
+  acquire_task_control_lock "$id"
+  require_tasks_axi
+  task_show_or_fail "$id" "task $id is absent"
+  [ "$(show_field "$show" state)" != "done" ] || fail "task $id is closed"
+  [ "$(show_field_value "$show" hold_kind)" = captain ] || fail "task $id is not held"
+  body=$(decode_shown_value "$(show_field "$show" body)")
+  [ -n "$(body_hold_set_timestamp "$body")" ] || fail "task $id has no hold timestamp"
+  digest=$(answer_records "$body" | awk 'NR == 1 { print $2 }')
+  if [ -z "$(body_action_state "$body")" ]; then
+    if [ -n "$digest" ] && printf '%s\n' "$body" | grep -Fx "Captain revisit digest: $digest" >/dev/null; then
+      publish_open_call "$id" "$show" "$(decoded_hold_reason "$show")"
+      printf 'revisited: %s\n' "$id"
+      return 0
+    fi
+    fail "task $id is not deferred"
+  fi
+  tasks_axi hold "$id" --reason "$(show_field_value "$show" hold_reason)" --kind captain >/dev/null \
+    || fail "cannot revisit $id"
+  end_deferral "$id" "$body" --archive-body
+  task_show_or_fail "$id" "task $id disappeared while it was revisited"
+  publish_open_call "$id" "$show" "$(decoded_hold_reason "$show")"
+  printf 'revisited: %s\n' "$id"
+}
+
 BINDING_DIR="$STATE/decision-bindings"
 BINDING_SCHEMA=fm-decision-binding.v1
 
@@ -1594,9 +1904,9 @@ sanitize_reconcile_provenance() {
 }
 
 command_answers() {
-  local origin='' source='' row rest key answer label mode id show state hold_kind body digest legacy_digest legacy_key
-  local recorded_digest recorded_mode occurrence tmp err closed=0 skipped=0 reason release_flag tab=$'\t'
-  local resolve_rc
+  local origin='' source='' row rest key answer label mode until answer_id id show state hold_kind body digest legacy_digest legacy_key
+  local recorded_digest recorded_mode occurrence tmp err closed=0 recorded=0 skipped=0 reason release_flag tab=$'\t'
+  local resolve_rc defer_status
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --source) shift; source=${1:-} ;;
@@ -1625,13 +1935,24 @@ command_answers() {
     answer=${rest%%"$tab"*}
     case "$rest" in *"$tab"*) rest=${rest#*"$tab"} ;; *) rest='' ;; esac
     label=${rest%%"$tab"*}
-    case "$rest" in *"$tab"*) mode=${rest#*"$tab"} ;; *) mode='' ;; esac
+    case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; mode=${rest%%"$tab"*} ;; *) rest=''; mode='' ;; esac
+    case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; until=${rest%%"$tab"*} ;; *) rest=''; until='' ;; esac
+    case "$rest" in *"$tab"*) answer_id=${rest#*"$tab"} ;; *) answer_id='' ;; esac
     [ -n "${key:-}" ] || continue
     case "$key" in *[!A-Za-z0-9._-]*) continue ;; esac
     [ "${#key}" -le 128 ] || continue
     answer=$(sanitize_field "${answer:-}")
     [ -n "$answer" ] || continue
     label=$(sanitize_field "${label:-}")
+    # A channel that sends no mode, done, or release cannot say defer, so a
+    # literal "later" from it must not become a close.
+    case "$answer" in
+      [Ll][Aa][Tt][Ee][Rr])
+        case "$mode" in
+          ''|done|release) mode=defer ;;
+        esac
+        ;;
+    esac
     if [ "$answer" = "$RECONCILE_VALUE" ]; then
       printf 'refused: %s (reconcile requests require a bound captured source)\n' "$key"
       skipped=$((skipped + 1))
@@ -1641,12 +1962,23 @@ command_answers() {
     case "${mode:-}" in
       ''|done) : ;;
       release) release_flag=--release ;;
+      defer) : ;;
       *)
         printf 'skipped: %s (unknown close mode %s)\n' "$key" "$(sanitize_field "$mode")"
         skipped=$((skipped + 1))
         continue
         ;;
     esac
+    if ! valid_answer_id "$answer_id"; then
+      printf 'refused: %s (answer id must be 1 to 128 characters from A-Z a-z 0-9 . _ -)\n' "$key"
+      skipped=$((skipped + 1))
+      continue
+    fi
+    if [ -n "$until" ] && [ "$mode" != defer ]; then
+      printf 'skipped: %s (date requires defer mode)\n' "$key"
+      skipped=$((skipped + 1))
+      continue
+    fi
     if [ "$release_flag" = --release ] && ! release_attended; then
       printf 'refused: %s (%s)\n' "$key" "$RELEASE_AWAY_REASON"
       skipped=$((skipped + 1))
@@ -1674,6 +2006,26 @@ command_answers() {
     fi
     keyed_decision_text "$source" "$id" "$answer" "$label" > "$tmp" \
       || fail "cannot stage the captain decision for $id"
+    if [ "$mode" = defer ]; then
+      # A subshell keeps one refused line from stopping the rest. It does not
+      # inherit the EXIT trap that releases the task lock, so it sets its own.
+      defer_status=0
+      (
+        trap captain_hold_cleanup EXIT
+        load_decision "$tmp"
+        defer_answer "$id" "$until" "$answer_id" "$source" "$answer"
+      ) </dev/null >/dev/null 2>"$err" || defer_status=$?
+      if [ "$defer_status" -eq 0 ]; then
+        [ ! -s "$err" ] || cat "$err" >&2
+        printf 'recorded: %s\n' "$id"
+        recorded=$((recorded + 1))
+      else
+        reason=$(tr -d '\n' < "$err" | sed 's/^fm-captain-hold: //')
+        printf 'skipped: %s (%s)\n' "$id" "$reason"
+        skipped=$((skipped + 1))
+      fi
+      continue
+    fi
     digest=$(sha256_text "$(cat "$tmp")")
     legacy_digest=''
     if [ "$id" != "$key" ]; then
@@ -1692,6 +2044,12 @@ command_answers() {
     state=$(show_field "$show" state)
     hold_kind=$(show_field_value "$show" hold_kind)
     body=$(show_field "$show" body)
+    if [ -n "$answer_id" ] \
+      && [ -n "$(seen_answer_record "$(decode_shown_value "$body")" "$answer_id" '' '')" ]; then
+      printf 'skipped: %s (%s)\n' "$id" "$(answer_id_reused "$answer_id")"
+      skipped=$((skipped + 1))
+      continue
+    fi
     recorded_digest=$(recorded_decision_digest "$body" || true)
     recorded_mode=$(recorded_resolution_mode "$body" || true)
     if body_has_resolution_record "$body" \
@@ -1737,7 +2095,11 @@ command_answers() {
     fi
   done
   rm -f -- "$tmp" "$err"
-  printf 'answers: closed=%s skipped=%s\n' "$closed" "$skipped"
+  if [ "$recorded" -gt 0 ]; then
+    printf 'answers: closed=%s recorded=%s skipped=%s\n' "$closed" "$recorded" "$skipped"
+  else
+    printf 'answers: closed=%s skipped=%s\n' "$closed" "$skipped"
+  fi
   [ "$skipped" -eq 0 ]
 }
 
@@ -2458,6 +2820,7 @@ case "${1:-}" in
   hold) shift; command_hold "$@" ;;
   answer) shift; command_answer "$@" ;;
   answers) shift; command_answers "$@" ;;
+  revisit) shift; command_revisit "$@" ;;
   reconcile-requests) shift; command_reconcile_requests "$@" ;;
   bind) shift; command_bind "$@" ;;
   unbind) shift; command_unbind "$@" ;;

@@ -862,13 +862,15 @@ fm_send_close_resolved_keys() { # <answer-text>
 # Feed the answered captain-held tasks to the ONE keyed-answer intake, as keyed
 # lines, exactly the way every other channel does. fm-send decides nothing here:
 # it does not build a decision record or choose a close path; the keys were
-# already resolved to task ids above, so the intake needs no legacy origin.
+# already resolved to task ids above, so the intake needs no legacy origin. Each
+# send is a new answer, so it carries an answer id of its own.
 fm_send_feed_resolved_holds() { # <answer-text>
-  local note=$1 k lines=''
+  local note=$1 k lines='' answer_id
   [ -n "$RESOLVE_HOLD_KEYS" ] || return 0
   note=$(printf '%s' "$note" | tr '\n\r\t' '   ' | LC_ALL=C tr -d '\000-\037\177')
+  answer_id="send-$(date +%s)-$$-$RANDOM"
   for k in $RESOLVE_HOLD_KEYS; do
-    lines="${lines}${k}"$'\t'"${note}"$'\t'$'\n'
+    lines="${lines}${k}"$'\t'"${note}"$'\t\t\t\t'"${answer_id}"$'\n'
   done
   if ! printf '%s' "$lines" | "$SCRIPT_DIR/fm-captain-hold.sh" answers \
     --source "a firstmate answer sent to $RESOLVE_TASK_ID" >/dev/null 2>&1; then
