@@ -11,7 +11,7 @@ fork 的首頁顯示的是 `main`，和上游一樣，但首頁右側 About 的�
 
 - **為什麼用 fork 而不是上游**：看板（`myshape/` 與 `bin/myshape*.sh`）和 first mate 這一側接看板的指令（`bin/fm-board*.sh`、`bin/fm-dispatch-plan.sh`、`fm-board/`）在 <https://github.com/guybeju/myshape> 開發。
   fork 的 `carry` 分支帶著兩者的一份釘住的副本，路徑和這裡寫的一樣，來自 [`myshape.lock`](myshape.lock) 記的那個 commit。
-  `carry` 是上游的 `main` 加上這份副本，再加上 fork 自己的修正，包括上游的指令裡接看板的四個地方（`bin/fm-session-start.sh` 一處、`bin/fm-captain-hold.sh` 兩處、`bin/fm-fleet-snapshot.sh` 一處）；上游沒有這些東西。
+  `carry` 是上游的 `main` 加上這份副本，再加上 fork 自己的修正，包括上游的指令裡接看板的五個地方（`bin/fm-session-start.sh` 一處、`bin/fm-captain-hold.sh` 三處、`bin/fm-fleet-snapshot.sh` 一處）；上游沒有這些東西。
   `bin/fm-fleet-snapshot.sh` 那一處是封存 blocker 的修正：code root 沒有它時，看板不回報那個 home（第 5 步的「不對時」）。
   `carry` 以外的 fork（例如另一台機器自己的 fork）要先把這個修正移植過去、提交、更新那個 home，看板才會回報；vendor 不會帶來。
   怎麼移植這個修正與其他 hook 點、怎麼做第一次 vendor，照 [port kit](fm-board/spec/port-to-a-fork.markdown)（第 2 節 hook 點的 PR、第 3 節第一次 vendor）；要移植的檔與那幾行也寫在[這一側的 handover](fm-board/spec/handover.markdown) 第 2 節。
@@ -246,8 +246,8 @@ bin/fm-board.sh install-rules
 規則是 first mate 的，所以安裝的指令與範本（`fm-board/rules/`）都在 first mate 這一側。
 它們在 guybeju/myshape 的 `adapters/firstmate/fm-board/rules/` 寫，跟著釘住的副本進來。
 
-**確認**：輸出有 `captain.md：新增（v21）` 與 `captain-shared.md：新增（v7）`（已經裝過的是 `已更新` 或 `已是最新`）。
-之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v21）；captain-shared.md 和範本相同（v7）`。
+**確認**：輸出有 `captain.md：新增（v21）` 與 `captain-shared.md：新增（v8）`（已經裝過的是 `已更新` 或 `已是最新`）。
+之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v21）；captain-shared.md 和範本相同（v8）`。
 裝完重開主 first mate 的 session：規則在下一次 session 開始或下一次壓縮之後才生效（`install-rules` 自己也會印這一句）。
 重開的 session 的啟動摘要裡會有第 5 步說的那一行；服務一直開著時是 `看板服務：在跑`。
 
@@ -331,6 +331,12 @@ bin/fm-board.sh install-rules
   舊版不認得 `schedule close` 的 `--link` 與 `--parts`，用了是用法錯。
   退回排程沒有備註之前的程式時，舊版不顯示備註、通知也不帶它，下一次存 `data/myshape/schedules.json` 會丟掉每個排程的備註；要留著就在退版之前用 `bin/myshape.sh list --json` 抄下來，回到新版再用 `bin/myshape.sh schedule note` 寫回去。
   舊版不認得 `schedule note`，用了是用法錯。
+  退回排程有「現在跑一次」之前的程式時，舊版把臨時的場次當成一般的場次，所以開著的那一場接下之後，下一場可能晚開或算成錯過；下一次存 `data/myshape/schedules.json` 會丟掉每一場的 `asked_by`，回到新版時那幾場仍當成一般的場次。
+  舊版不認得 `schedule run`，用了是用法錯。
+  退回待決事項的每個選項有自己的結果之前的程式時，舊版不讀 `option_results`，每個選項又照整張卡的設定：答了會放行工作的卡，按「先不要」也放行。
+  還沒送完的延後作答記成失敗，原因是「mode 只能是 done 或 release」，什麼都沒改；在頁面上忽略它，再答一次。
+  已經延後的待決事項日期照舊，舊版把它顯示成答了但還開著，到了期限會提醒 first mate。
+  共用規則要跟著退回沒有 `--option` 的版本（[rollout「之後怎麼更新」](fm-board/spec/rollout.markdown)）。
   退回看板有「機器」分頁之前的程式時，`state/fm-board/machines.json` 與 `state/fm-board/machines.lock/` 可以留著，舊版不讀。
 
 ## 8. 有 second mate 時
