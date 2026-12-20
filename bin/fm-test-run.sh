@@ -545,7 +545,6 @@ tests/fm-send-strict.test.sh
 tests/fm-spawn-batch.test.sh
 tests/fm-supervision-instructions.test.sh
 tests/fm-t3-mcp.test.sh
-tests/fm-test-run.test.sh
 tests/fm-tmux-submit-busy.test.sh
 tests/fm-transition-lib.test.sh
 tests/fm-x-mode.test.sh
@@ -557,33 +556,32 @@ EOF
 # refresh procedure are owned by docs/fm-test-portable-shards.md.
 portable_parallel_weight_hints() {
   cat <<'EOF'
-tests/fm-arm-pretool-check.test.sh 33778
-tests/fm-backend-herdr.test.sh 36331
-tests/fm-backend-t3code.test.sh 239245
-tests/fm-brief.test.sh 10594
-tests/fm-captain-hold-lifecycle.test.sh 343658
-tests/fm-cd-pretool-check.test.sh 16801
-tests/fm-composer-ghost.test.sh 2292
-tests/fm-composer-lib.test.sh 9521
-tests/fm-crew-state.test.sh 82058
-tests/fm-ensure-agents-md.test.sh 895
-tests/fm-grok-harness.test.sh 7666
-tests/fm-herdr-lab.test.sh 18325
-tests/fm-lint.test.sh 252498
-tests/fm-park.test.sh 70085
-tests/fm-pi-primary-types.test.sh 5426
-tests/fm-pr-merge.test.sh 300199
-tests/fm-review-diff.test.sh 4134
-tests/fm-send-popup-settle.test.sh 6624
-tests/fm-send-settle.test.sh 2310
-tests/fm-send-strict.test.sh 4804
-tests/fm-spawn-batch.test.sh 2987
-tests/fm-supervision-instructions.test.sh 809
-tests/fm-t3-mcp.test.sh 57613
-tests/fm-test-run.test.sh 156781
-tests/fm-tmux-submit-busy.test.sh 2600
-tests/fm-transition-lib.test.sh 101
-tests/fm-x-mode.test.sh 29896
+tests/fm-arm-pretool-check.test.sh 33828
+tests/fm-backend-herdr.test.sh 49036
+tests/fm-backend-t3code.test.sh 237898
+tests/fm-brief.test.sh 14502
+tests/fm-captain-hold-lifecycle.test.sh 832738
+tests/fm-cd-pretool-check.test.sh 26683
+tests/fm-composer-ghost.test.sh 2973
+tests/fm-composer-lib.test.sh 23598
+tests/fm-crew-state.test.sh 135656
+tests/fm-ensure-agents-md.test.sh 882
+tests/fm-grok-harness.test.sh 9403
+tests/fm-herdr-lab.test.sh 38867
+tests/fm-lint.test.sh 615690
+tests/fm-park.test.sh 80571
+tests/fm-pi-primary-types.test.sh 30928
+tests/fm-pr-merge.test.sh 702201
+tests/fm-review-diff.test.sh 19452
+tests/fm-send-popup-settle.test.sh 7816
+tests/fm-send-settle.test.sh 2760
+tests/fm-send-strict.test.sh 5602
+tests/fm-spawn-batch.test.sh 3976
+tests/fm-supervision-instructions.test.sh 1490
+tests/fm-t3-mcp.test.sh 32974
+tests/fm-tmux-submit-busy.test.sh 3009
+tests/fm-transition-lib.test.sh 406
+tests/fm-x-mode.test.sh 41993
 EOF
 }
 
@@ -602,22 +600,24 @@ portable_parallel_lane_weight() {
 # Portable parallel shard 1: LPT balance of the proven-isolated set over the
 # hints above. Stored order agrees with this lane's --list-scheduled output.
 # tests/fm-pi-primary-types.test.sh runs the production-consumer typecheck here;
-# its own header owns temporary dependency provisioning.
+# its own header owns temporary dependency provisioning. Keep it here in a new
+# split: ci.yml gives only this parallel lane its prerequisite guard.
 list_portable_parallel_1() {
   cat <<'EOF'
 tests/fm-captain-hold-lifecycle.test.sh
 tests/fm-backend-t3code.test.sh
 tests/fm-crew-state.test.sh
 tests/fm-park.test.sh
-tests/fm-t3-mcp.test.sh
+tests/fm-backend-herdr.test.sh
 tests/fm-herdr-lab.test.sh
-tests/fm-cd-pretool-check.test.sh
-tests/fm-grok-harness.test.sh
 tests/fm-pi-primary-types.test.sh
+tests/fm-cd-pretool-check.test.sh
 tests/fm-review-diff.test.sh
-tests/fm-tmux-submit-busy.test.sh
+tests/fm-grok-harness.test.sh
+tests/fm-send-strict.test.sh
+tests/fm-spawn-batch.test.sh
 tests/fm-composer-ghost.test.sh
-tests/fm-transition-lib.test.sh
+tests/fm-supervision-instructions.test.sh
 EOF
 }
 
@@ -626,18 +626,16 @@ list_portable_parallel_2() {
   cat <<'EOF'
 tests/fm-pr-merge.test.sh
 tests/fm-lint.test.sh
-tests/fm-test-run.test.sh
-tests/fm-backend-herdr.test.sh
-tests/fm-arm-pretool-check.test.sh
 tests/fm-x-mode.test.sh
-tests/fm-brief.test.sh
+tests/fm-arm-pretool-check.test.sh
+tests/fm-t3-mcp.test.sh
 tests/fm-composer-lib.test.sh
+tests/fm-brief.test.sh
 tests/fm-send-popup-settle.test.sh
-tests/fm-send-strict.test.sh
-tests/fm-spawn-batch.test.sh
+tests/fm-tmux-submit-busy.test.sh
 tests/fm-send-settle.test.sh
 tests/fm-ensure-agents-md.test.sh
-tests/fm-supervision-instructions.test.sh
+tests/fm-transition-lib.test.sh
 EOF
 }
 
@@ -701,7 +699,8 @@ is_proven_isolated_script() {
 # The portable serial remainder: every tests/*.test.sh that is neither
 # proven-isolated nor real-herdr-gated. Watcher, lock, AFK, real tmux, daemon,
 # secondmate lifecycle, bootstrap, the live-harness-optin family, GUI-backend,
-# and other unproven work stays here. Derived rather than enumerated so a newly added test
+# other unproven work, and suites left out of the proven set for lane balance
+# stay here. Derived rather than enumerated so a newly added test
 # lands here by default instead of falling out of every lane.
 list_portable_serial() {
   local s base fam
@@ -992,6 +991,7 @@ tests/fm-test-fixture-cleanup.test.sh 3798
 tests/fm-test-fixtures.test.sh 9942
 tests/fm-test-isolation-proof.test.sh 3366
 tests/fm-test-linux.test.sh 286
+tests/fm-test-run.test.sh 437766
 tests/fm-test-signal-guard.test.sh 48072
 tests/fm-test-signals.test.sh 4265
 tests/fm-test-tap-verify.test.sh 579

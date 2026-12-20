@@ -45,7 +45,6 @@ This record owns concurrent isolation evidence for the portable parallel candida
 - `tests/fm-spawn-batch.test.sh`
 - `tests/fm-supervision-instructions.test.sh`
 - `tests/fm-t3-mcp.test.sh`
-- `tests/fm-test-run.test.sh`
 - `tests/fm-tmux-submit-busy.test.sh`
 - `tests/fm-transition-lib.test.sh`
 - `tests/fm-x-mode.test.sh`
@@ -99,6 +98,14 @@ The backend suite spawns real tasks, and `fm-spawn.sh` creates each task's `/tmp
 - Command: `bin/fm-test-isolation-proof.sh --jobs 4 --json <path>` on macOS arm64 with Bash 5.3 and tmux, run under `caffeinate -i`
 - Result: `FM_ISOLATION_SUMMARY total=27 failed=0 concurrency=4 duration_ms=1372646`
 - `tests/fm-park.test.sh` exit 0 (188248 ms).
+
+## 2026-12-21: Runner contract suite removed
+
+`tests/fm-test-run.test.sh` left the candidate set, because the two parallel lanes no longer fit their 30-minute job limit with it and the serial lanes had modeled room.
+It was removed for duration balance, not for a failed isolation proof.
+Nothing was added, and no new proof run was made.
+The remaining 26 candidates are a subset of the 27 that passed together in the 2026-11-10 run above, `FM_ISOLATION_SUMMARY total=27 failed=0 concurrency=4 duration_ms=1372646`.
+The hosted parallel lanes run their suites one after another, so their results do not depend on this concurrency proof.
 
 ## Family concurrency proofs
 
