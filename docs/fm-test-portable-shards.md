@@ -9,17 +9,19 @@ Balance hints come from serial runs of the real lanes on `ubuntu-latest`.
 The concurrent isolation proof in [fm-test-isolation-proof.md](fm-test-isolation-proof.md) establishes concurrency safety, not serial CI duration.
 Local timings are not interchangeable with CI timings: platform and machine load can affect each script differently and change their relative weights.
 
-The parallel hint table was refreshed on 2026-09-30 from five Ubuntu CI runs: [36583881812](https://github.com/kunchenguid/firstmate/actions/runs/36583881812), [36658498535](https://github.com/kunchenguid/firstmate/actions/runs/36658498535), [36663947738](https://github.com/kunchenguid/firstmate/actions/runs/36663947738), [36664663190](https://github.com/kunchenguid/firstmate/actions/runs/36664663190), and [36669175457](https://github.com/kunchenguid/firstmate/actions/runs/36669175457).
-`tests/fm-park.test.sh` is now a portable parallel member; its 70085 ms parallel hint is its completed passing Ubuntu `FM_TEST_END` sample from CI run [42730709201](https://github.com/kunchenguid/firstmate/actions/runs/42730709201), and `tests/fm-arm-pretool-check.test.sh` moved to parallel lane 2 to keep the lanes within 5%.
-The 239245 ms `tests/fm-backend-t3code.test.sh` and 57613 ms `tests/fm-t3-mcp.test.sh` parallel hints are the slowest successful Ubuntu samples from CI runs [39463576576](https://github.com/kunchenguid/firstmate/actions/runs/39463576576), [39814995718](https://github.com/kunchenguid/firstmate/actions/runs/39814995718), and [39883948163](https://github.com/kunchenguid/firstmate/actions/runs/39883948163).
-Both suites run in the portable parallel lanes: every case id the backend suite spawns carries a per-run suffix and its cleanup removes only the `/tmp/fm-<id>` directories that run created, and both suites passed running concurrently with each other and beside another parallel suite (see [`fm-test-isolation-proof.md`](fm-test-isolation-proof.md)).
+The parallel hint table was refreshed on 2026-12-21 from the `FM_TEST_END` log markers of five `carry-hosted-tests.yml` runs on `ubuntu-24.04` runners: [49606008476](https://github.com/guybeju/firstmate/actions/runs/49606008476), [49606036918](https://github.com/guybeju/firstmate/actions/runs/49606036918), [49606074902](https://github.com/guybeju/firstmate/actions/runs/49606074902), [49606107065](https://github.com/guybeju/firstmate/actions/runs/49606107065), and [50664923094](https://github.com/guybeju/firstmate/actions/runs/50664923094).
+Each parallel hint is the slowest passing `duration_ms` per script across those runs, including a second attempt of lane 2 in the first and third.
+In those two runs the first attempt of lane 2 was cancelled at its 30-minute cap, so only the scripts that had already passed there count.
+`tests/fm-captain-hold-lifecycle.test.sh` gained cases between the fourth run, which holds its slowest sample, and the fifth, so its 832738 ms hint can be low for a slow runner.
+`tests/fm-backend-t3code.test.sh` and `tests/fm-t3-mcp.test.sh` run in the portable parallel lanes: every case id the backend suite spawns carries a per-run suffix and its cleanup removes only the `/tmp/fm-<id>` directories that run created, and both suites passed running concurrently with each other and beside another parallel suite (see [`fm-test-isolation-proof.md`](fm-test-isolation-proof.md)).
 
 The serial hint table was refreshed on 2026-11-27 from the `FM_TEST_END` log markers of five `carry-hosted-tests.yml` runs on `ubuntu-24.04` runners: [45951146769](https://github.com/guybeju/firstmate/actions/runs/45951146769), [45947430950](https://github.com/guybeju/firstmate/actions/runs/45947430950), [45942599849](https://github.com/guybeju/firstmate/actions/runs/45942599849), [45942599831](https://github.com/guybeju/firstmate/actions/runs/45942599831), and [45240120207](https://github.com/guybeju/firstmate/actions/runs/45240120207).
 That workflow uploads no timing artifact, so the job logs are the only source.
 Each serial hint is the slowest passing `duration_ms` per script across those runs.
 None of the five runs was green as a whole, and in three of them serial shard 4 was cancelled at its 30-minute cap, so its scripts after the cancellation point have samples only from the other two runs.
 One file's passing duration varied by up to about 1.8x between these runs, which is why per-file maxima rather than medians are the packing weights.
-Three serial hints are exceptions.
+Four serial hints are exceptions.
+`tests/fm-test-run.test.sh` (437766 ms) moved here from the parallel lanes on 2026-12-21, and its hint comes from the five runs of the parallel refresh.
 `tests/fm-harness-liveness-drift-live-e2e.test.sh` (1309 ms) and `tests/fm-secondmate-busy-contract-live-e2e.test.sh` (90000 ms) failed in every one of those runs, so they keep their earlier hints, which are above every failed sample.
 The native-Windows-only `tests/fm-pi-windows-shell-invocation.test.sh` retains its separate 5121 ms measurement from 2026-09-06T21:02Z instead of a portable capability skip.
 An existing live-capability skip is a portable-runner measurement, not a timing claim for the unavailable live integration.
@@ -49,14 +51,18 @@ Its scheduling regressions also check stored parallel lane order and preserve se
 These checks do not detect a script outgrowing an existing hint or establish measured job headroom.
 Refresh `portable_parallel_weight_hints` with the slowest completed `duration_ms` per script from several green CI runs' `fm-test-timing-portable-parallel-*` artifacts whenever the parallel set gains scripts or a member grows materially.
 
-The slowest serial member is `tests/fm-remote-secondmate-lifecycle-e2e.test.sh`, whose 1080396 ms hosted sample alone fills most of a shard's modeled budget.
-With the 2026-11-27 serial refresh the per-file maxima sum to about 268 minutes, so fourteen serial shards are the fewest that keep every modeled shard under the 20-minute packing target; read the current packing from `--check-coverage`.
+The slowest serial member is `tests/fm-remote-secondmate-lifecycle-e2e.test.sh`, whose 1080396 ms hint alone fills most of a shard's modeled budget.
+Known limit: run [49606107065](https://github.com/guybeju/firstmate/actions/runs/49606107065) recorded a passing 1545573 ms sample of that suite, against 938937 to 1002557 ms in the other four runs of the parallel refresh.
+That sample is over the packing budget on its own, so no lane assignment fits it and the hint stays at 1080396 ms; a runner that slow brings its shard close to the 30-minute cap.
+With `tests/fm-test-run.test.sh` added, the serial hints sum to about 277 minutes, so fourteen serial shards are the fewest that keep every modeled shard under the 20-minute packing target; read the current packing from `--check-coverage`.
+As of 2026-12-21 the serial shards have modeled room for about three more unmeasured suites at the default weight; after that the guard refuses and a fifteenth shard is due.
 This is a packing estimate from per-file maxima, not a successful whole-shard timing or a guarantee of future headroom.
 
 ## Portable serial remainder
 
 `portable-serial` includes every `tests/*.test.sh` that is neither proven-isolated nor `real-herdr-gated`.
 It keeps watcher, lock, AFK, real tmux, daemon, secondmate lifecycle, bootstrap, the `live-harness-optin` family, GUI-backend, and other unproven work serial.
+It also holds `tests/fm-test-run.test.sh`, which left the proven-isolated set to balance the parallel lanes (see [`fm-test-isolation-proof.md`](fm-test-isolation-proof.md)).
 Membership is derived rather than enumerated, so a newly added test lands here by default.
 
 ## Portable serial CI shards
