@@ -346,7 +346,7 @@ expect_line 'closed: no-sha' 'an answer without a question SHA-256 is not applie
 pass 'an answer without a question SHA-256 is applied as before'
 
 ask_in "$home" bad-sha
-for bad in "$(printf '%064d' 0 | tr 0 A)" abc "${old_sha}0" "$old_sha"$'\t'extra; do
+for bad in '' "$(printf '%064d' 0 | tr 0 A)" abc "${old_sha}0" "$old_sha"$'\t'extra; do
   out=$(feed "$home" bad-sha go 'done' '' '' "$bad" || printf 'rc=%s\n' "$?")
   case "$out" in
     'refused: bad-sha (question sha256 must be 64 lowercase hexadecimal characters)'*'rc=1') : ;;
@@ -369,7 +369,8 @@ exact_case() {  # <task-id> <reason> <mode> <expected-line>
     "$home" "$1" go "$3" "$day" "$answer_id" "$sha"
 }
 exact_case bytes-lines $'要合併嗎？（第一批）\n說明第二行\n選項：合併 | 先不要' 'done' 'closed: bytes-lines'
-exact_case bytes-breaks $'Ends with two line breaks?\n\n' defer 'recorded: bytes-breaks'
+breaks=$'Ends with two line breaks?\n\n'
+exact_case bytes-breaks "$breaks" defer 'recorded: bytes-breaks'
 exact_case bytes-long "$long"$'\n第二行 (long)\n選項：是 | 否' release 'closed: bytes-long'
 plain='Plain question, not encoded? 選項：是 | 否'
 (cd "$home" && tasks-axi add bytes-plain 'Sample call bytes-plain' --kind ship --repo sample >/dev/null \
@@ -378,6 +379,24 @@ plain='Plain question, not encoded? 選項：是 | 否'
 expect_line 'closed: bytes-plain' 'the answer to a plain reason was not applied' \
   "$home" bytes-plain go 'done' '' '' "$(sha_of "$plain")"
 pass 'the question SHA-256 is taken over the question exactly as the board reads it'
+
+# A call put off keeps its question, byte for byte: through a resend, a
+# revisit and a date that has come, the answer to it still applies.
+expect_line 'recorded: bytes-breaks' 'a resend of the deferral was not confirmed' \
+  "$home" bytes-breaks go defer 2099-01-01 w-bytes-breaks "$(sha_of "$breaks")"
+run_hold revisit bytes-breaks >/dev/null
+[ "$(asked_sha "$home" bytes-breaks)" = "$(sha_of "$breaks")" ] || fail 'a revisit changed the question the board reads'
+expect_line 'closed: bytes-breaks' 'the answer to a revisited question was not applied' \
+  "$home" bytes-breaks yes 'done' '' '' "$(sha_of "$breaks")"
+ask_in "$home" bytes-due --reason "$breaks"
+expect_line 'recorded: bytes-due' 'the deferral was not recorded' \
+  "$home" bytes-due wait defer 2099-01-01 w-due "$(sha_of "$breaks")"
+[ "$(FM_SNAPSHOT_NOW=2099-06-01T00:00:00Z asked_sha "$home" bytes-due)" = "$(sha_of "$breaks")" ] \
+  || fail 'a date that has come changed the question the board reads'
+FM_CAPTAIN_HOLD_NOW=2099-06-01T00:00:00Z expect_line 'closed: bytes-due' \
+  'the answer to a question whose date has come was not applied' \
+  "$home" bytes-due yes 'done' '' '' "$(sha_of "$breaks")"
+pass 'a call put off keeps its question for the answer through a resend, a revisit and its date'
 
 for mode in 'done' release; do
   ask_in "$home" "replay-$mode"

@@ -246,7 +246,8 @@ The command exits nonzero when any key was skipped.
 
 A channel that shows the question can send its SHA-256 in the seventh field, so an answer that first arrives after the question changed is never applied to the new one.
 The hash is over the question exactly as `bin/fm-fleet-snapshot.sh` reports it, line breaks at its end included.
-It is compared under the task's control lock, the lock `hold` takes to change the question, so the question cannot change between the comparison and the write.
+It is compared under the task's control lock, the lock `hold` takes to change the question, so `hold` cannot change it between the comparison and the write.
+A raw `tasks-axi hold` takes no such lock.
 A resend of an answer already applied is recognised first, by its id or its recorded words, so a replayed close or release still reports `closed:`.
 A line without the field is not compared, which keeps chat and captured review pages as they were.
 The script's help owns the field rules and the exact reasons it reports.

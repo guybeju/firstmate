@@ -1033,18 +1033,17 @@ write_hold_line() {  # <task-id> <shown-body> <label> <value>
   rm -f -- "$tmp"
 }
 
-# The reason as the caller wrote it, whichever form the row stores.
+# The reason as the caller wrote it, whichever form the row stores, every byte
+# of it, as bin/fm-fleet-snapshot.sh hands it to a board.
 decoded_hold_reason() {  # <show-output>
   jq -n --arg reason "$(show_field_value "$1" hold_reason)" '{records: [{hold_reason: $reason}]}' \
-    | fm_hold_reason_decode_stream json | jq -r '.records[0].hold_reason'
+    | fm_hold_reason_decode_stream json | jq -j '.records[0].hold_reason'
 }
 
-# The SHA-256 of the question a task asks now: the decoded reason, every byte
-# of it, as bin/fm-fleet-snapshot.sh hands it to a board. It streams, because a
-# command substitution would drop the line breaks at its end.
+# The SHA-256 of the question a task asks now. It streams, because a command
+# substitution would drop the line breaks at the end of the reason.
 question_sha256() {  # <show-output>
-  jq -n --arg reason "$(show_field_value "$1" hold_reason)" '{records: [{hold_reason: $reason}]}' \
-    | fm_hold_reason_decode_stream json | jq -j '.records[0].hold_reason' | sha256_stdin
+  decoded_hold_reason "$1" | sha256_stdin
 }
 
 # An answer that names the question it answered is refused when the task asks
@@ -1602,7 +1601,7 @@ command_answer() {
     shift
   done
   validate_slug task-id "$id"
-  valid_question_sha256 "$question" || fail "--question-sha256 $QUESTION_SHA256_RULE"
+  [ -z "$question" ] || valid_question_sha256 "$question" || fail "--question-sha256 $QUESTION_SHA256_RULE"
   if [ "$release" = 1 ] && ! release_attended; then
     fail "task $id stays held: $RELEASE_AWAY_REASON"
   fi
@@ -1726,10 +1725,8 @@ valid_answer_id() {  # <answer-id-or-empty>
 
 QUESTION_SHA256_RULE='must be 64 lowercase hexadecimal characters'
 
-# An empty value means the channel named no question.
-valid_question_sha256() {  # <question-sha256-or-empty>
+valid_question_sha256() {  # <question-sha256>
   local LC_ALL=C
-  [ -z "$1" ] && return 0
   [ "${#1}" -eq 64 ] && case "$1" in *[!0-9a-f]*) false ;; esac
 }
 
@@ -1954,7 +1951,7 @@ sanitize_reconcile_provenance() {
 command_answers() {
   local origin='' source='' row rest key answer label mode until answer_id id show state hold_kind body digest legacy_digest legacy_key
   local recorded_digest recorded_mode occurrence tmp err closed=0 recorded=0 skipped=0 reason release_flag tab=$'\t'
-  local resolve_rc defer_status question
+  local resolve_rc defer_status question question_sent
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --source) shift; source=${1:-} ;;
@@ -1986,7 +1983,7 @@ command_answers() {
     case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; mode=${rest%%"$tab"*} ;; *) rest=''; mode='' ;; esac
     case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; until=${rest%%"$tab"*} ;; *) rest=''; until='' ;; esac
     case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; answer_id=${rest%%"$tab"*} ;; *) rest=''; answer_id='' ;; esac
-    case "$rest" in *"$tab"*) question=${rest#*"$tab"} ;; *) question='' ;; esac
+    case "$rest" in *"$tab"*) question=${rest#*"$tab"}; question_sent=1 ;; *) question=''; question_sent=0 ;; esac
     [ -n "${key:-}" ] || continue
     case "$key" in *[!A-Za-z0-9._-]*) continue ;; esac
     [ "${#key}" -le 128 ] || continue
@@ -2023,7 +2020,7 @@ command_answers() {
       skipped=$((skipped + 1))
       continue
     fi
-    if ! valid_question_sha256 "$question"; then
+    if [ "$question_sent" = 1 ] && ! valid_question_sha256 "$question"; then
       printf 'refused: %s (question sha256 %s)\n' "$key" "$QUESTION_SHA256_RULE"
       skipped=$((skipped + 1))
       continue
