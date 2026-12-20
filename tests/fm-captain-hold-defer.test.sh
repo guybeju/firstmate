@@ -89,8 +89,9 @@ run_hold_in() {  # <home> <command args...>
     FM_CONFIG_OVERRIDE="$in_home/config" "$ROOT/bin/fm-captain-hold.sh" "$@"
 }
 # Feed one answer line; prints the intake's output and returns its status.
-feed() {  # <home> <task-id> <answer> <mode> <date> [answer-id]
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$3" "$4" "$5" "${6:-}" \
+# The seventh field is sent only when a question SHA-256 is given.
+feed() {  # <home> <task-id> <answer> <mode> <date> [answer-id] [question-sha256]
+  printf '%s\t%s\t%s\t%s\t%s\t%s%s\n' "$2" "$3" "$3" "$4" "$5" "${6:-}" "${7+$'\t'$7}" \
     | run_hold_in "$1" answers --source "the test channel"
 }
 expect_line() {  # <expected-first-line> <message> <feed args...>
@@ -306,6 +307,168 @@ expect_line 'recorded: old-lost-date' 'the dated deferral was not recorded' \
 run_hold hold old-lost-date --reason "$REASON" >/dev/null
 assert_old_call_live old-lost-date 'a call that lost its date aged out of sight'
 pass 'a deferral that lost its date is open again'
+
+# --- an answer that names the question it answered -------------------------
+
+CHANGED='the question changed since this answer'
+sha_of() {  # <text>: its SHA-256, over exactly these bytes
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -d' ' -f1
+  else
+    printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1
+  fi
+}
+# The SHA-256 of the question as a board reads it: the snapshot's decoded
+# hold reason, every byte of it.
+asked_sha() {  # <home> <task-id>
+  local question
+  question=$(FM_HOME="$1" "$ROOT/bin/fm-fleet-snapshot.sh" --json \
+    | jq -j --arg id "$2" '.backlog.records[] | select(.id == $id) | .hold_reason'; printf .)
+  sha_of "${question%.}"
+}
+
+old_sha=$(sha_of "$REASON")
+for mode in 'done' release defer; do
+  ask_in "$home" "asked-$mode"
+  run_hold hold "asked-$mode" --reason "$OTHER_REASON" >/dev/null
+  before=$(show_task "asked-$mode")
+  if [ "$mode" = defer ]; then day=2099-01-01 answer_id=w-1; else day='' answer_id=''; fi
+  expect_line "skipped: asked-$mode ($CHANGED)" "a $mode answer to the old question was applied" \
+    "$home" "asked-$mode" go "$mode" "$day" "$answer_id" "$old_sha"
+  [ "$(show_task "asked-$mode")" = "$before" ] || fail "a $mode answer to the old question changed the task"
+  assert_bucket live "$home" "asked-$mode" "a $mode answer to the old question moved the call"
+done
+pass 'an answer to a question that changed since is applied by no mode'
+
+ask_in "$home" no-sha
+run_hold hold no-sha --reason "$OTHER_REASON" >/dev/null
+expect_line 'closed: no-sha' 'an answer without a question SHA-256 is not applied as before' "$home" no-sha go 'done' ''
+pass 'an answer without a question SHA-256 is applied as before'
+
+ask_in "$home" bad-sha
+for bad in '' "$(printf '%064d' 0 | tr 0 A)" abc "${old_sha}0" "$old_sha"$'\t'extra; do
+  out=$(feed "$home" bad-sha go 'done' '' '' "$bad" || printf 'rc=%s\n' "$?")
+  case "$out" in
+    'refused: bad-sha (question sha256 must be 64 lowercase hexadecimal characters)'*'rc=1') : ;;
+    *) fail "the question SHA-256 '$bad' was not refused: $out" ;;
+  esac
+done
+run_hold open bad-sha || fail 'a refused question SHA-256 closed the call'
+pass 'a question SHA-256 that is not 64 lowercase hexadecimal characters is refused'
+
+# Every byte counts, line breaks at the end included, in every encoding a
+# hold reason is stored in.
+long=$(printf '這一段說明很長，用來超過摘要的上限。%.0s' $(seq 30))
+exact_case() {  # <task-id> <reason> <mode> <expected-line>
+  local sha day='' answer_id=''
+  ask_in "$home" "$1" --reason "$2"
+  sha=$(asked_sha "$home" "$1")
+  [ "$sha" = "$(sha_of "$2")" ] || fail "the board does not read the question of $1 byte for byte"
+  [ "$3" != defer ] || { day=2099-01-01; answer_id="w-$1"; }
+  expect_line "$4" "the answer to the question of $1, as the board read it, was not applied" \
+    "$home" "$1" go "$3" "$day" "$answer_id" "$sha"
+}
+exact_case bytes-lines $'要合併嗎？（第一批）\n說明第二行\n選項：合併 | 先不要' 'done' 'closed: bytes-lines'
+breaks=$'Ends with two line breaks?\n\n'
+exact_case bytes-breaks "$breaks" defer 'recorded: bytes-breaks'
+exact_case bytes-long "$long"$'\n第二行 (long)\n選項：是 | 否' release 'closed: bytes-long'
+plain='Plain question, not encoded? 選項：是 | 否'
+(cd "$home" && tasks-axi add bytes-plain 'Sample call bytes-plain' --kind ship --repo sample >/dev/null \
+  && tasks-axi hold bytes-plain --reason "$plain" --kind captain >/dev/null)
+[ "$(asked_sha "$home" bytes-plain)" = "$(sha_of "$plain")" ] || fail 'the board does not read a plain reason byte for byte'
+expect_line 'closed: bytes-plain' 'the answer to a plain reason was not applied' \
+  "$home" bytes-plain go 'done' '' '' "$(sha_of "$plain")"
+pass 'the question SHA-256 is taken over the question exactly as the board reads it'
+
+# A call put off keeps its question, byte for byte: through a resend, a
+# revisit and a date that has come, the answer to it still applies.
+expect_line 'recorded: bytes-breaks' 'a resend of the deferral was not confirmed' \
+  "$home" bytes-breaks go defer 2099-01-01 w-bytes-breaks "$(sha_of "$breaks")"
+run_hold revisit bytes-breaks >/dev/null
+[ "$(asked_sha "$home" bytes-breaks)" = "$(sha_of "$breaks")" ] || fail 'a revisit changed the question the board reads'
+expect_line 'closed: bytes-breaks' 'the answer to a revisited question was not applied' \
+  "$home" bytes-breaks yes 'done' '' '' "$(sha_of "$breaks")"
+ask_in "$home" bytes-due --reason "$breaks"
+expect_line 'recorded: bytes-due' 'the deferral was not recorded' \
+  "$home" bytes-due wait defer 2099-01-01 w-due "$(sha_of "$breaks")"
+[ "$(FM_SNAPSHOT_NOW=2099-06-01T00:00:00Z asked_sha "$home" bytes-due)" = "$(sha_of "$breaks")" ] \
+  || fail 'a date that has come changed the question the board reads'
+FM_CAPTAIN_HOLD_NOW=2099-06-01T00:00:00Z expect_line 'closed: bytes-due' \
+  'the answer to a question whose date has come was not applied' \
+  "$home" bytes-due yes 'done' '' '' "$(sha_of "$breaks")"
+pass 'a call put off keeps its question for the answer through a resend, a revisit and its date'
+
+for mode in 'done' release; do
+  ask_in "$home" "replay-$mode"
+  sha=$(asked_sha "$home" "replay-$mode")
+  expect_line "closed: replay-$mode" "the $mode answer was not applied" "$home" "replay-$mode" go "$mode" '' '' "$sha"
+  expect_line "closed: replay-$mode" "a resend of the applied $mode answer was not confirmed" \
+    "$home" "replay-$mode" go "$mode" '' '' "$sha"
+done
+pass 'a resend of an applied close or release is confirmed before its question is compared'
+
+ask_in "$home" rehold
+sha=$(asked_sha "$home" rehold)
+expect_line 'closed: rehold' 'the release was not applied' "$home" rehold go release '' '' "$sha"
+run_hold hold rehold --reason "$OTHER_REASON" >/dev/null
+expect_line "skipped: rehold ($CHANGED)" 'a resent release answered the question asked since' \
+  "$home" rehold go release '' '' "$sha"
+run_hold open rehold || fail 'a resent release released the question asked since'
+pass 'a resent release does not release a new question on the same task'
+
+ask_in "$home" raw-swap
+sha=$(asked_sha "$home" raw-swap)
+expect_line 'recorded: raw-swap' 'the deferral was not recorded' "$home" raw-swap wait defer '' w-1 "$sha"
+expect_line 'recorded: raw-swap' 'a resend of the answer in force was not confirmed' \
+  "$home" raw-swap wait defer '' w-1 "$sha"
+(cd "$home" && tasks-axi hold raw-swap --reason 'Some other question?' --kind captain >/dev/null)
+expect_line 'skipped: raw-swap (changed since this answer)' 'a resend confirmed a question replaced outside hold' \
+  "$home" raw-swap wait defer '' w-1 "$sha"
+pass 'a resent deferral is recorded only while its question is still asked'
+
+ask_in "$home" direct
+printf 'go\n' > "$home/direct.txt"
+before=$(show_task direct)
+rc=0
+out=$(run_hold answer direct --decision-file "$home/direct.txt" --question-sha256 "$(sha_of "$OTHER_REASON")" 2>&1) \
+  || rc=$?
+[ "$rc" = 1 ] && [ "$out" = "fm-captain-hold: $CHANGED" ] \
+  || fail "answer applied an answer to another question (rc=$rc): $out"
+[ "$(show_task direct)" = "$before" ] || fail 'a refused answer to another question changed the task'
+rc=0
+out=$(run_hold answer direct --decision-file "$home/direct.txt" --question-sha256 "${old_sha^^}" 2>&1) || rc=$?
+[ "$rc" = 1 ] && [ "$out" = 'fm-captain-hold: --question-sha256 must be 64 lowercase hexadecimal characters' ] \
+  || fail "answer took a malformed question SHA-256 (rc=$rc): $out"
+[ "$(show_task direct)" = "$before" ] || fail 'a malformed question SHA-256 changed the task'
+run_hold answer direct --decision-file "$home/direct.txt" --question-sha256 "$(asked_sha "$home" direct)" >/dev/null \
+  || fail 'answer refused the answer to the question asked now'
+pass 'answer compares the question itself, under the task lock'
+
+# A call closed outside this script still gets its answer recorded, but only
+# the answer to the question it asked.
+ask_in "$home" closed-outside
+(cd "$home" && tasks-axi "done" closed-outside >/dev/null)
+printf 'go\n' > "$home/closed-outside.txt"
+before=$(show_task closed-outside)
+rc=0
+out=$(run_hold answer closed-outside --decision-file "$home/closed-outside.txt" \
+  --question-sha256 "$(sha_of "$OTHER_REASON")" 2>&1) || rc=$?
+[ "$rc" = 1 ] && [ "$out" = "fm-captain-hold: $CHANGED" ] \
+  || fail "answer recorded an answer to another question on a closed call (rc=$rc): $out"
+[ "$(show_task closed-outside)" = "$before" ] || fail 'a refused answer changed the closed call'
+run_hold answer closed-outside --decision-file "$home/closed-outside.txt" --question-sha256 "$old_sha" >/dev/null \
+  || fail 'answer refused to record the answer to the question the closed call asked'
+case "$(show_task closed-outside)" in
+  *'Resolution mode: repaired'*) : ;;
+  *) fail 'the answer to a call closed outside this script was not recorded' ;;
+esac
+pass 'a call closed outside this script records only the answer to its own question'
+
+ask_in "$home" trailing
+expect_line 'recorded: trailing' 'the deferral was not recorded' "$home" trailing wait defer '' w-1
+run_hold hold trailing --reason "$REASON"$'\n' >/dev/null
+assert_bucket live "$home" trailing 'a question that gained a line break kept the deferral of the old one'
+pass 'hold tells the same question by the same bytes'
 
 # --- a second mate tells its parent home -----------------------------------
 

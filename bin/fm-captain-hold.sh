@@ -23,7 +23,7 @@
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
 #     [--on-answer close|release] [--option '<option>=close|release|later:<days>d']...
-#   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
+#   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release] [--question-sha256 <hex>]
 #   fm-captain-hold.sh revisit <task-id>
 #   fm-captain-hold.sh pr-policy <task-id> <PR-url> <merged|closed|terminal> <close|release>
 #   fm-captain-hold.sh settle-pr <task-id> <PR-url>
@@ -59,10 +59,10 @@
 # readers decode them (bin/fm-hold-reason-lib.sh owns the encoding).
 # `--until` holds the task with a date through `tasks-axi hold --until`, so a
 # question that is not due yet is stored as a date instead of a live card.
-# Repeating an active hold with the same reason keeps a deferral the captain
-# gave through `answers`; any other hold removes it, so a new question or a new
-# hold always starts open. A repeat without --until drops a date, and a call
-# whose deferral lost its date is open again.
+# Repeating an active hold with the same reason, byte for byte, keeps a deferral
+# the captain gave through `answers`; any other hold removes it, so a new
+# question or a new hold always starts open. A repeat without --until drops a
+# date, and a call whose deferral lost its date is open again.
 # `--on-answer` records, on a `Captain hold on answer: close|release` body line,
 # what the caller declares the captain's answer does to the task, so a channel
 # can show that outcome and declare it as the close mode instead of asking.
@@ -110,7 +110,7 @@
 # ONE KEYED-ANSWER INTAKE, FED BY EVERY CHANNEL.
 # "A keyed answer resolves its matching captain-held task" is a single
 # capability, owned here and nowhere else. `answers` reads
-# `<task-id>\t<answer>\t<label>[\t<mode>[\t<date>[\t<answer id>]]]` lines on
+# `<task-id>\t<answer>\t<label>[\t<mode>[\t<date>[\t<answer id>[\t<question sha256>]]]]` lines on
 # stdin. A closing line resolves its task through the very same `answer` path
 # above, so every guard applies identically no matter which channel the answer
 # arrived on. The key IS the task id - no identity arithmetic. The optional
@@ -146,6 +146,18 @@
 # same words and date. The ids stay in the body through a revisit, a new
 # question and a new hold. Without an id, the answer's words and date identify
 # it. `recorded:` always means the call is put off that way now.
+# The seventh field is the SHA-256 of the question the channel showed: the
+# decoded hold reason exactly as bin/fm-fleet-snapshot.sh reports it, every
+# byte, line breaks at its end included. Anything but 64 lowercase hexadecimal
+# characters is refused; a line without it is not compared. A `done` or
+# `release` line that sends it leaves the fifth and sixth fields empty. It is
+# compared under the task's lock, after the line is recognised as a resend: a
+# resend of an applied close or release is still `closed:`, and a resent
+# deferral is `recorded:` only while its question is still asked, else
+# `skipped: <task> (changed since this answer)`. Any other answer to a
+# question that changed since is `skipped: <task> (the question changed since
+# this answer)` and writes nothing. `answer --question-sha256 <hex>` makes the
+# same comparison for a closing line, after its own read under the lock.
 # Legacy input: an optional positional origin (or a stored concrete-origin
 # binding) makes a key that names no task fall back to the old
 # `<origin>-decision-<key>` identity, so an in-flight pre-collapse channel
@@ -422,14 +434,18 @@ release_task_control_lock() {
   CAPTAIN_CONTROL_LOCK=
 }
 
-sha256_text() {  # <text>
+sha256_stdin() {
   if command -v shasum >/dev/null 2>&1; then
-    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+    shasum -a 256 | awk '{print $1}'
   elif command -v sha256sum >/dev/null 2>&1; then
-    printf '%s' "$1" | sha256sum | awk '{print $1}'
+    sha256sum | awk '{print $1}'
   else
     fail "shasum or sha256sum is required"
   fi
+}
+
+sha256_text() {  # <text>
+  printf '%s' "$1" | sha256_stdin
 }
 
 # The legacy derived identity older installs minted for a captain call.
@@ -1017,10 +1033,23 @@ write_hold_line() {  # <task-id> <shown-body> <label> <value>
   rm -f -- "$tmp"
 }
 
-# The reason as the caller wrote it, whichever form the row stores.
+# The reason as the caller wrote it, whichever form the row stores, every byte
+# of it, as bin/fm-fleet-snapshot.sh hands it to a board.
 decoded_hold_reason() {  # <show-output>
   jq -n --arg reason "$(show_field_value "$1" hold_reason)" '{records: [{hold_reason: $reason}]}' \
-    | fm_hold_reason_decode_stream json | jq -r '.records[0].hold_reason'
+    | fm_hold_reason_decode_stream json | jq -j '.records[0].hold_reason'
+}
+
+# The SHA-256 of the question a task asks now. It streams, because a command
+# substitution would drop the line breaks at the end of the reason.
+question_sha256() {  # <show-output>
+  decoded_hold_reason "$1" | sha256_stdin
+}
+
+# An answer that names the question it answered is refused when the task asks
+# another one now; an answer that names none is not compared.
+require_same_question() {  # <show-output> <question-sha256-or-empty>
+  [ -z "$2" ] || [ "$(question_sha256 "$1")" = "$2" ] || fail "the question changed since this answer"
 }
 
 # End a deferral: the state line goes, and the age of the open question counts
@@ -1362,7 +1391,7 @@ command_hold() {
     if [ "$existing_hold_kind" = captain ] && [ "$existing_held" = yes ]; then
       preserve_hold_set=1
       if [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
-        && [ "$(decoded_hold_reason "$show")" = "$(printf '%s' "$reason")" ]; then
+        && [ "$(question_sha256 "$show")" = "$(sha256_text "$reason")" ]; then
         same_question=1
       fi
     fi
@@ -1559,18 +1588,20 @@ remove_interrupted_answer_stamp() {  # <task-id>
 }
 
 command_answer() {
-  local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence
+  local id=${1:-} decision_file='' release=0 question='' show state hold_kind body outcome recorded_mode occurrence
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --decision-file) shift; decision_file=${1:-} ;;
       --release) release=1 ;;
+      --question-sha256) shift; question=${1:-}; [ -n "$question" ] || { usage >&2; exit 2; } ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
   done
   validate_slug task-id "$id"
+  [ -z "$question" ] || valid_question_sha256 "$question" || fail "--question-sha256 $QUESTION_SHA256_RULE"
   if [ "$release" = 1 ] && ! release_attended; then
     fail "task $id stays held: $RELEASE_AWAY_REASON"
   fi
@@ -1616,6 +1647,7 @@ command_answer() {
     # this really was the captain's item rather than ordinary finished work.
     [ "$hold_kind" = captain ] \
       || fail "task $id was never held for the captain; nothing to record an answer on"
+    require_same_question "$show" "$question"
     write_resolution_record "$id" repaired "$body"
     remove_interrupted_answer_stamp "$id"
     task_show "$id" || fail "task $id disappeared while recording the answer"
@@ -1634,7 +1666,9 @@ command_answer() {
     # finish; a different digest is a NEW answer on a re-held task and gets
     # its own record on top. Either way the close mode is the caller's flag,
     # checked against an interrupted close's recorded mode so a retry cannot
-    # silently flip a release into a close.
+    # silently flip a release into a close. The question comes first: a record
+    # left by a release before a new question was asked finishes nothing.
+    require_same_question "$show" "$question"
     if body_has_resolution_record "$body" \
       && [ "$(recorded_decision_digest "$body" || true)" = "$DECISION_DIGEST" ]; then
       recorded_mode=$(recorded_resolution_mode "$body" || true)
@@ -1689,6 +1723,13 @@ valid_answer_id() {  # <answer-id-or-empty>
   [ "${#1}" -le 128 ]
 }
 
+QUESTION_SHA256_RULE='must be 64 lowercase hexadecimal characters'
+
+valid_question_sha256() {  # <question-sha256>
+  local LC_ALL=C
+  [ "${#1}" -eq 64 ] && case "$1" in *[!0-9a-f]*) false ;; esac
+}
+
 answer_id_reused() {  # <answer-id>
   printf 'answer id %s was already used for another answer' "$1"
 }
@@ -1738,8 +1779,8 @@ publish_open_call() {  # <task-id> <show-output> <note>
 # Put a captain call off with the answer in DECISION_TEXT. Only `answers` calls
 # this, and no command of this script other than `answers` sets the deferral, so
 # a call is never put off without an answer on the intake.
-defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty> <source> <answer>
-  local id=$1 until=$2 answer_id=$3 show body stamp record seen encoded tmp note
+defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty> <source> <answer> <question-sha256-or-empty>
+  local id=$1 until=$2 answer_id=$3 question=$6 show body stamp record seen encoded tmp note
   local -a until_args=()
   record="${answer_id:-(none)} $DECISION_DIGEST defer ${until:--}"
   if [ -n "$until" ]; then note="until $until"; else note='with no date'; fi
@@ -1751,6 +1792,9 @@ defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty> <source> <an
   if [ -n "$seen" ]; then
     [ "${seen#* }" = "${record#* }" ] || fail "$(answer_id_reused "$answer_id")"
     answer_in_force "$show" "$seen" || fail "changed since this answer"
+    # `hold` ends the deferral when it asks another question; this catches a
+    # question replaced without it.
+    [ -z "$question" ] || [ "$(question_sha256 "$show")" = "$question" ] || fail "changed since this answer"
     [ -z "$until" ] || [[ "$until" > "$(utc_today)" ]] \
       || fail "its date has come; the call is open again"
     # Again, for a first delivery that stopped before its parent line; the
@@ -1760,6 +1804,7 @@ defer_answer() {  # <task-id> <until-or-empty> <answer-id-or-empty> <source> <an
   fi
   [ "$(show_field "$show" state)" != "done" ] || fail "already closed"
   [ "$(show_field_value "$show" hold_kind)" = captain ] || fail "not held for the captain"
+  require_same_question "$show" "$question"
   [ -z "$until" ] || validate_deferral_date "$until"
   stamp=$(body_hold_set_timestamp "$body")
   [ -n "$stamp" ] || fail "task $id has no hold timestamp"
@@ -1906,7 +1951,7 @@ sanitize_reconcile_provenance() {
 command_answers() {
   local origin='' source='' row rest key answer label mode until answer_id id show state hold_kind body digest legacy_digest legacy_key
   local recorded_digest recorded_mode occurrence tmp err closed=0 recorded=0 skipped=0 reason release_flag tab=$'\t'
-  local resolve_rc defer_status
+  local resolve_rc defer_status question question_sent
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --source) shift; source=${1:-} ;;
@@ -1937,7 +1982,8 @@ command_answers() {
     label=${rest%%"$tab"*}
     case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; mode=${rest%%"$tab"*} ;; *) rest=''; mode='' ;; esac
     case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; until=${rest%%"$tab"*} ;; *) rest=''; until='' ;; esac
-    case "$rest" in *"$tab"*) answer_id=${rest#*"$tab"} ;; *) answer_id='' ;; esac
+    case "$rest" in *"$tab"*) rest=${rest#*"$tab"}; answer_id=${rest%%"$tab"*} ;; *) rest=''; answer_id='' ;; esac
+    case "$rest" in *"$tab"*) question=${rest#*"$tab"}; question_sent=1 ;; *) question=''; question_sent=0 ;; esac
     [ -n "${key:-}" ] || continue
     case "$key" in *[!A-Za-z0-9._-]*) continue ;; esac
     [ "${#key}" -le 128 ] || continue
@@ -1971,6 +2017,11 @@ command_answers() {
     esac
     if ! valid_answer_id "$answer_id"; then
       printf 'refused: %s (answer id must be 1 to 128 characters from A-Z a-z 0-9 . _ -)\n' "$key"
+      skipped=$((skipped + 1))
+      continue
+    fi
+    if [ "$question_sent" = 1 ] && ! valid_question_sha256 "$question"; then
+      printf 'refused: %s (question sha256 %s)\n' "$key" "$QUESTION_SHA256_RULE"
       skipped=$((skipped + 1))
       continue
     fi
@@ -2013,7 +2064,7 @@ command_answers() {
       (
         trap captain_hold_cleanup EXIT
         load_decision "$tmp"
-        defer_answer "$id" "$until" "$answer_id" "$source" "$answer"
+        defer_answer "$id" "$until" "$answer_id" "$source" "$answer" "$question"
       ) </dev/null >/dev/null 2>"$err" || defer_status=$?
       if [ "$defer_status" -eq 0 ]; then
         [ ! -s "$err" ] || cat "$err" >&2
@@ -2081,8 +2132,10 @@ command_answers() {
       skipped=$((skipped + 1))
       continue
     fi
+    # The question is compared in `answer`, under the task's lock, not here.
     # shellcheck disable=SC2086  # release_flag is empty or a single literal flag.
-    if "$0" answer "$id" --decision-file "$tmp" $release_flag </dev/null >/dev/null 2>"$err"; then
+    if "$0" answer "$id" --decision-file "$tmp" $release_flag ${question:+--question-sha256 "$question"} \
+      </dev/null >/dev/null 2>"$err"; then
       # A parent-channel delivery problem is reported on stderr by the answer
       # path even when the close succeeded; keep it visible.
       [ ! -s "$err" ] || cat "$err" >&2
