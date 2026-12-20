@@ -53,7 +53,7 @@ T2 過了期限，看板在船長面前放一張「沒人處理的議題」（�
 | D10 看不清 | 那個 home 過期 | 看板 | — |
 | D6 送答中 | 看板對這個問題的作答寫入是 `waiting`、`sending`、`retrying`，或已送達、但送達之後那個 home 還沒有一次好的讀取開始過 | 看板（重試有上限；送達時就重讀那個 home） | — |
 | D7 答了沒送到 | 作答寫入是 `failed`、`undelivered`、`unknown` | 船長（重送、忽略） | — |
-| D8 答了沒關 | 作答寫入已送達，送達之後才開始的一次好的讀取裡待決事項還在 | aggregator | D8 |
+| D8 答了沒關 | 作答寫入已送達，送達之後才開始的一次好的讀取裡待決事項還在；`mode` 是 `defer` 的作答不算（那是延到某天，照下面的規則是 D3，日期到了是 D1） | aggregator | D8 |
 | D9 讀不懂 | `hold_bucket` 是看板不認得的字，或是 `dated` 而 `hold_until` 沒有、是 null 或不是真的日期或時間（格式同排隊項目的 `hold_until`，[contracts](contracts.markdown) C14） | aggregator | D9 |
 | D4 等其他工作 | `blocked`，每個 blocker 都是同一個 home 裡看板看得到的開著的卡，順著等下去不繞圈 | 時間 | — |
 | D5 等看不到的工作 | `blocked`，有 blocker 看不到或繞圈 | aggregator | D5 |
@@ -141,7 +141,7 @@ O3 過了期限就進它議題的「沒人接」卡（決定 5 選 B）：船長
 | S4 等船長啟用 | aggregator 建的、要先啟用、還沒看過 | 船長 | — |
 | S3 A 暫停的 | 暫停中，最後一筆暫停紀錄的 `by` 是 aggregator | aggregator | S3 |
 | S2 船長暫停的 | 其他暫停中的 | 船長 | — |
-| S6 沒有人接 | 最近連續 N 場是 `untaken` 或 `timed_out`（`missed` 不算也不打斷），N 是 S6 的提醒值 | aggregator | S6（以場數算） |
+| S6 沒有人接 | 最近連續 N 場是 `untaken` 或 `timed_out`（`missed` 與現在跑一次的場次不算也不打斷），N 是 S6 的提醒值 | aggregator | S6（以場數算） |
 | S1 會響 | 其他 | 時間 | — |
 
 一場、寫入、程式確認本來就各有完整的生命週期（[contracts](contracts.markdown) 第 3.5、3.9、7 節），不改。
@@ -166,7 +166,7 @@ S6 與結束通知：時鐘照時間結束一場（`untaken` 或 `timed_out`）�
 | N4 延到某天 | 船長按了〔延到 <日期>〕，日期還沒到，而且成員都是那時列出的 | 時間 | 船長選的日期，最多 90 天；之後新冒出來的成員照樣交給船長 |
 | 已不需要 | 沒有成員過了期限 | 終止 | — |
 
-一張卡同時有兩個逾期的原因（例如一筆停著又沒有議題的項目）只列一行，兩個原因寫在一起。「沒人接」卡的按鈕：〔延到 <日期>〕、〔移到暫緩〕（沒有議題的那張沒有）、〔請 <aggregator> 處理〕（一張卡只能按一次；沒有議題的那張沒有，因為訊息一定在一個議題底下）；成員是排程的另有〔恢復排程〕（S3）或〔暫停排程〕（S6），沒有議題的排隊項目與 agent 另有既有的歸併選單（〔歸到…〕、〔歸併到…〕，送 `tag`）。卡上沒有「關閉並封存」，也沒有關掉要你動手項目的按鈕。〔請 <aggregator> 處理〕送一則固定句子的 `message`（[contracts](contracts.markdown) 第 7.1 節），列出那時的成員。
+一張卡同時有兩個逾期的原因（例如一筆停著又沒有議題的項目）只列一行，兩個原因寫在一起。「沒人接」卡的按鈕：〔延到 <日期>〕、〔移到暫緩〕（沒有議題的那張沒有）、〔請 <aggregator> 處理〕（一張卡只能按一次；沒有議題的那張沒有，因為訊息一定在一個議題底下）；成員是排程的另有〔恢復排程〕（S3）或〔暫停排程〕（S6），沒有議題的待決事項、排隊項目（〔歸到…〕）與 agent（〔歸併到…〕）另有既有的歸併選單，送 `tag`。卡上沒有「關閉並封存」，也沒有關掉要你動手項目的按鈕。〔請 <aggregator> 處理〕送一則固定句子的 `message`（[contracts](contracts.markdown) 第 7.1 節），列出那時的成員。
 
 兩種卡存在 `lifecycle.json`（第 6 節）；出現時寫一筆 `stall.raised`，不需要了寫一筆 `stall.settled`（`outcome` 是 `idle` 或 `stall`），船長的〔先不關〕、〔延到〕與〔請 <aggregator> 處理〕寫 `lifecycle.answered`（`outcome` 是 `kept`、`deferred` 或 `asked`），`by` 照 contracts 第 3.3 節。
 
