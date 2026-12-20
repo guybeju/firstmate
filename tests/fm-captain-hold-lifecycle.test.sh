@@ -944,6 +944,114 @@ test_hold_records_what_an_answer_does() {
   pass "hold --on-answer records the answer outcome and keeps it across repeated holds"
 }
 
+# The newest `Captain hold option results:` record on a task, as compact JSON,
+# or nothing when the task has none.
+option_results_of() {  # <home> <task-id>
+  tasks_in "$1" show "$2" --full | sed -n 's/^  body: //p' \
+    | jq -Rr 'try fromjson catch .' \
+    | sed -n 's/^Captain hold option results: //p' | head -1 | jq -c .
+}
+
+# `hold --option '<option>=<result>'` records on the held task a result for each
+# option on the card's 選項 line. Every option needs exactly one result, a
+# refused call holds nothing, and the record lives only while the card shows the
+# same options.
+test_hold_records_a_result_for_each_option() {
+  local home show reason expected bad
+  home=$(make_home option-results)
+  tasks_in "$home" add sample-dispatch "Dispatch the sample work" --kind ship --repo sample >/dev/null \
+    || fail "could not create the gated work item"
+  reason=$'Dispatch the sample work now?\n選項：go | wait'
+
+  for bad in 'go=release|wait=finish' 'go=release|wait=later' 'go=release|wait=later:0d' \
+    'go=release|wait=later:91d' 'go=release|wait=later:2099-01-01' 'go=release' \
+    'go=release|wait=close|go=close' 'go=release|wait=close|skip=close' 'go release|wait=close'; do
+    local -a args=()
+    local item
+    IFS='|' read -r -a items <<< "$bad"
+    for item in "${items[@]}"; do args+=(--option "$item"); done
+    if run_captain "$home" hold sample-dispatch --reason "$reason" "${args[@]}" \
+      > "$home/bad.out" 2> "$home/bad.err"; then
+      fail "hold accepted the option results $bad"
+    fi
+    assert_grep "fm-captain-hold: --option" "$home/bad.err" \
+      "the refusal of $bad did not name the option problem"
+    show=$(tasks_in "$home" show sample-dispatch --full)
+    assert_contains "$show" "held: no" "a refused option result ($bad) still held the task"
+  done
+  if run_captain "$home" hold sample-dispatch --reason "Dispatch it?" --option 'go=release' \
+    > "$home/bad.out" 2> "$home/bad.err"; then
+    fail "hold accepted option results for a card that shows no options"
+  fi
+  assert_grep "fm-captain-hold: --option needs options on the card" "$home/bad.err" \
+    "the refusal did not say the card shows no options"
+
+  run_captain "$home" hold sample-dispatch --reason "$reason" \
+    --option 'wait=later:14d' --option 'go=release' >/dev/null \
+    || fail "hold with a result for each option failed"
+  expected='[{"option":"go","result":"release"},{"option":"wait","result":"later:14d"}]'
+  assert_equals "$expected" "$(option_results_of "$home" sample-dispatch)" \
+    "the hold did not record each option's result in the card's option order"
+
+  run_captain "$home" hold sample-dispatch --reason "$reason" >/dev/null \
+    || fail "repeating the same hold failed"
+  assert_equals "$expected" "$(option_results_of "$home" sample-dispatch)" \
+    "repeating the same hold dropped the option results"
+  run_captain "$home" hold sample-dispatch \
+    --reason $'Dispatch the sample work today?\n選項：go | wait' >/dev/null \
+    || fail "restating the question with the same options failed"
+  assert_equals "$expected" "$(option_results_of "$home" sample-dispatch)" \
+    "a restated question with the same options dropped their results"
+  run_captain "$home" hold sample-dispatch \
+    --reason $'Dispatch the sample work today?\n選項：go | wait | skip' >/dev/null \
+    || fail "restating the question with other options failed"
+  assert_equals "" "$(option_results_of "$home" sample-dispatch)" \
+    "results recorded for other options survived a question that shows new ones"
+
+  run_captain "$home" hold sample-dispatch --reason "$reason" \
+    --option 'go=release' --option 'wait=close' >/dev/null \
+    || fail "recording the option results again failed"
+  printf 'sample-dispatch\tgo\tgo\trelease\n' \
+    | run_captain "$home" answers --source "option results fixture" >/dev/null \
+    || fail "could not release the call"
+  run_captain "$home" hold sample-dispatch --reason "$reason" >/dev/null \
+    || fail "could not hold released work again"
+  assert_equals "" "$(option_results_of "$home" sample-dispatch)" \
+    "a new hold after a release inherited the previous call's option results"
+  show=$(tasks_in "$home" show sample-dispatch --full)
+  assert_not_contains "$show" "Captain hold on answer:" \
+    "option results wrote a card-wide outcome"
+  pass "hold --option records one result per option and keeps it only for the same options"
+}
+
+# A deferral with a day keeps the call held for the captain and keeps its option
+# results, so the record is still there when the call comes back.
+test_option_results_survive_a_deferral() {
+  local home show expected reason
+  home=$(make_home option-results-defer)
+  tasks_in "$home" add sample-dispatch "Dispatch the sample work" --kind ship --repo sample >/dev/null \
+    || fail "could not create the gated work item"
+  reason=$'Dispatch the sample work now?\n選項：go | wait'
+  run_captain "$home" hold sample-dispatch --reason "$reason" --on-answer release \
+    --option 'go=release' --option 'wait=later:14d' >/dev/null || fail "hold with option results failed"
+  expected=$(option_results_of "$home" sample-dispatch)
+  printf 'sample-dispatch\twait\twait\tdefer\t2099-01-01\n' \
+    | run_captain "$home" answers --source "option results fixture" >/dev/null \
+    || fail "the deferral of wait was not recorded"
+  run_captain "$home" open sample-dispatch || fail "the deferral closed the call"
+  show=$(tasks_in "$home" show sample-dispatch --full)
+  assert_contains "$show" "held: yes" "the deferred call is no longer held"
+  assert_contains "$show" "hold_until: 2099-01-01" "the deferred call does not come back on its day"
+  assert_equals "$expected" "$(option_results_of "$home" sample-dispatch)" \
+    "the deferral dropped the option results the returning card needs"
+  printf 'sample-dispatch\tgo\tgo\trelease\n' \
+    | run_captain "$home" answers --source "option results fixture 2" >/dev/null \
+    || fail "go on the returning card did not release the call"
+  show=$(tasks_in "$home" show sample-dispatch --full)
+  assert_contains "$show" "held: no" "go did not release the work"
+  pass "a deferral keeps the call held with its option results until go releases it"
+}
+
 # --release lifts the hold instead of closing, preserving the work item's own
 # body under the record; a re-held task later accepts a new answer.
 test_release_frees_held_work() {
@@ -5192,6 +5300,8 @@ test_completion_gate_attests_and_transfers
 test_answer_records_and_closes
 test_release_frees_held_work
 test_hold_records_what_an_answer_does
+test_hold_records_a_result_for_each_option
+test_option_results_survive_a_deferral
 test_release_is_attended_only
 test_release_rechecks_away_after_waiting_on_task_lock
 test_hold_stamp_precedes_hold_visibility
