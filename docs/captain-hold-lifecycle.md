@@ -215,7 +215,7 @@ The [lifecycle policy](../.agents/skills/captain-hold-lifecycle/SKILL.md#policy)
 
 "A keyed answer resolves its matching captain-held task" is one capability with one owner.
 `answers` is its channel-agnostic entry point.
-It reads `<task-id>\t<answer>\t<label>[\t<mode>[\t<date>[\t<answer id>]]]` lines and applies the mode to the named task.
+It reads `<task-id>\t<answer>\t<label>[\t<mode>[\t<date>[\t<answer id>[\t<question sha256>]]]]` lines and applies the mode to the named task.
 Every guard therefore applies identically no matter which channel the answer arrived on.
 
 The optional mode column carries a card-declared result:
@@ -237,9 +237,19 @@ Each key is reported as follows:
 | A replay whose answer and requested close mode match the newest record | An idempotent `closed:`. |
 | A replay with a mode mismatch | Skipped. |
 | Puts a call off | `recorded:` when the call is put off that way afterwards, otherwise `skipped:` with the reason. |
+| Names a question the task no longer asks | `skipped:` with the reason; nothing is written. |
 
 The command exits nonzero when any key was skipped.
 `--source` is provenance text recorded in the durable decision, never a behavior switch, and the command carries no per-channel branch.
+
+### An answer to a question that changed
+
+A channel that shows the question can send its SHA-256 in the seventh field, so an answer that first arrives after the question changed is never applied to the new one.
+The hash is over the question exactly as `bin/fm-fleet-snapshot.sh` reports it, line breaks at its end included.
+It is compared under the task's control lock, the lock `hold` takes to change the question, so the question cannot change between the comparison and the write.
+A resend of an answer already applied is recognised first, by its id or its recorded words, so a replayed close or release still reports `closed:`.
+A line without the field is not compared, which keeps chat and captured review pages as they were.
+The script's help owns the field rules and the exact reasons it reports.
 
 ### Putting a call off
 
@@ -250,7 +260,7 @@ The deferral is stored at the top of the task body: a state line directly under 
 | --- | --- |
 | An answer with an id not seen before | Replaces it. |
 | A resend of an answer already seen | Nothing; the id decides, not the words and the date. |
-| `hold` repeated with the same reason under the same active hold | Kept, with its place in the body. |
+| `hold` repeated with the same reason, byte for byte, under the same active hold | Kept, with its place in the body. |
 | Any other `hold` | Removed, so a new question and a new hold start open, with their age counted from that moment. |
 | `revisit` | Removed; the question is live again, and its age counts from that moment. |
 | The hold's date is lost or has come | The call is live, whatever its age. |
@@ -606,6 +616,7 @@ The suite does not test the accepted merge-to-cleanup re-hold window or asynchro
 - Interrupted answer closure retains the stamp until close and restores resolution-first ordering on retry.
 - Deferral through `--until` leaves `captain_actionable` false until due.
 - `tests/fm-captain-hold-defer.test.sh` covers [putting a call off](#putting-a-call-off): answer ids, dates, repeated and changed holds, body text, the parent channel, and answers sent from chat.
+  It also covers [an answer to a question that changed](#an-answer-to-a-question-that-changed) in every mode: the exact bytes, resends, a question replaced outside `hold`, and `answer --question-sha256` under the lock.
 
 ### Legacy paths
 

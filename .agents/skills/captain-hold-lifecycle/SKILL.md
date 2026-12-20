@@ -47,6 +47,7 @@ When the captain says "later", send the exact answer to the `answers` intake wit
 Send `defer` only for the captain's own words or his press on the card, with the date he gave; never defer a captain call because you judge it can wait.
 An undated deferral stays in Charted Next until `revisit` returns it to the live call, and `--all-decisions` exposes it for review.
 "A keyed answer resolves its matching captain-held task" is one capability with one owner, `bin/fm-captain-hold.sh answers`, and every channel that carries a captain answer feeds it the same task id and answer; a channel never maps keys to tasks, records a decision, or resolves anything itself.
+A channel that showed the question may also send its SHA-256, and an answer to a question that changed since is then not applied; the script's help owns the field.
 Chat already feeds it through `bin/fm-send.sh --resolve-key`, and a captured-answer source feeds it once bound with `bin/fm-captain-hold.sh bind <source-id>`; bind before arming the source, and key each structured question by the held task's id.
 An unbound source and a key that names no captain-held task both simply feed nothing: the answer is still captured and firstmate is still woken, and closing falls back to the direct command above.
 One answer value is reserved and closes nothing: `reconcile` means "go re-check reality", never "the captain answered", so the shared intake refuses it from every channel and creates nothing.
