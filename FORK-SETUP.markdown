@@ -11,7 +11,7 @@ fork 的首頁顯示的是 `main`，和上游一樣，但首頁右側 About 的�
 
 - **為什麼用 fork 而不是上游**：看板（`myshape/` 與 `bin/myshape*.sh`）和 first mate 這一側接看板的指令（`bin/fm-board*.sh`、`bin/fm-dispatch-plan.sh`、`fm-board/`）在 <https://github.com/guybeju/myshape> 開發。
   fork 的 `carry` 分支帶著兩者的一份釘住的副本，路徑和這裡寫的一樣，來自 [`myshape.lock`](myshape.lock) 記的那個 commit。
-  `carry` 是上游的 `main` 加上這份副本，再加上 fork 自己的修正，包括上游的指令裡接看板的五個地方（`bin/fm-session-start.sh` 一處、`bin/fm-captain-hold.sh` 三處、`bin/fm-fleet-snapshot.sh` 一處）；上游沒有這些東西。
+  `carry` 是上游的 `main` 加上這份副本，再加上 fork 自己的修正，包括上游的指令裡接看板的六個地方（`bin/fm-session-start.sh` 一處、`bin/fm-captain-hold.sh` 四處、`bin/fm-fleet-snapshot.sh` 一處）；上游沒有這些東西。
   `bin/fm-fleet-snapshot.sh` 那一處是封存 blocker 的修正：code root 沒有它時，看板不回報那個 home（第 5 步的「不對時」）。
   `carry` 以外的 fork（例如另一台機器自己的 fork）要先把這個修正移植過去、提交、更新那個 home，看板才會回報；vendor 不會帶來。
   怎麼移植這個修正與其他 hook 點、怎麼做第一次 vendor，照 [port kit](fm-board/spec/port-to-a-fork.markdown)（第 2 節 hook 點的 PR、第 3 節第一次 vendor）；要移植的檔與那幾行也寫在[這一側的 handover](fm-board/spec/handover.markdown) 第 2 節。
@@ -289,6 +289,10 @@ bin/fm-board.sh install-rules
   手動處理：做完那件事之後在看板上回答那個待決事項，答了就關掉；或請 first mate 用 `bin/myshape.sh todo add` 把它放成要你動手的項目，再回答那個待決事項。
   **確認**：沒有選篩選時（有篩選時按「這個篩選之外還有」那一行回到「全部」），「等你決定」裡沒有 `動手：` 開頭的待決事項；更新後的 `bin/fm-board.sh --help` 不再列 `adopt`。
   退回這一版之前的程式時，舊版又把還開著的這種 hold 搬上看板（[rollout「之後怎麼更新」](fm-board/spec/rollout.markdown)）。
+- **作答帶問題的 SHA-256 的那一次更新**（只有一次）：看板送的每一個作答多帶第七欄，使用者看到的問題的 SHA-256；問題在回答之後改過時，那個作答記成失敗，不會用在新的問題上。
+  順序不能反：每一個 home，遠端的 second mate 也算，都要先跑有 fork 那一半（guybeju/firstmate#141）的版本，看板才換成送第七欄的這一版。
+  不認得第七欄的 `answers` 拒絕看板送去的每一個作答，記成失敗、頁面寫出原因，什麼都沒寫入（[port kit](fm-board/spec/port-to-a-fork.markdown) 第 2.6 節）。
+  **確認**：更新之前，每個 home 的 `bin/fm-captain-hold.sh --help` 裡都有 `--question-sha256`。
 - **規則範本有變**：更新後 `bin/fm-board.sh rules` 會印 `和範本不同`；由使用者決定之後再跑一次 `bin/fm-board.sh install-rules`，再重開 session。
   有 second mate 時，先和第 8 節第 4 點一樣確認每個 home 都是 `相同` 再裝：新的規則可能用到只有新版程式才有的指令，例如共用規則從 v3 起叫 second mate 跑 `bin/fm-board.sh tag`，還沒更新的 home 沒有這支指令。
 - **上游有新版**：只有在 fork 的維護者把上游的 `main` 合併進 `carry` 之後才會到你手上，之後就和「fork 有新版」一樣（[rollout「之後怎麼更新」](fm-board/spec/rollout.markdown)）。
@@ -337,6 +341,8 @@ bin/fm-board.sh install-rules
   還沒送完的延後作答記成失敗，原因是「mode 只能是 done 或 release」，什麼都沒改；在頁面上忽略它，再答一次。
   已經延後的待決事項日期照舊，舊版把它顯示成答了但還開著，到了期限會提醒 first mate。
   共用規則要跟著退回沒有 `--option` 的版本（[rollout「之後怎麼更新」](fm-board/spec/rollout.markdown)）。
+  退回作答帶問題的 SHA-256 之前的看板時不用另外做什麼：舊版不送第七欄，作答照舊套用，只是問題在回答之後改過時，那個答案又會用在新的問題上。
+  fork 要退回沒有 guybeju/firstmate#141 的版本時，先退看板，不然看板送去的每一個作答都會被拒絕。
   退回看板有「機器」分頁之前的程式時，`state/fm-board/machines.json` 與 `state/fm-board/machines.lock/` 可以留著，舊版不讀。
 
 ## 8. 有 second mate 時
