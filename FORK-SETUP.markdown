@@ -77,7 +77,7 @@ firstmate 本身的需求只在上游的文件寫一次，照那裡準備：
   選用的、不進 git 的 `config/fleet-capacity-routes` 加上沒有 second mate 的機器，格式寫在那支指令的檔頭；這些機器要用金鑰檔或 ssh config 就能登入，因為看板給程式的環境沒有 `SSH_AUTH_SOCK`，`BatchMode` 也從不詢問。
   卡上的手機清單來自每台機器自己的 `~/.local/state/fm-host-facts/host-facts.json`，由 Firstmate 以外的程式寫；沒有這個檔的機器就沒有手機清單。
   這個 fork 的 `bin/fm-capacity.sh --json` 給 `threads`（這個系統看到的執行緒數）與磁碟的 `total_gb`，所以卡上有 CPU 長條與執行緒數，磁碟一行有總量與長條；讀不到負載或執行緒數時沒有 CPU 長條，讀不到磁碟總量時那一行只有剩多少。
-  它不給最上層的 `wsl` 與 `lanes.machine`，看板這一側改用 auto 模式才有的 `vitals.wsl` 與 `budget.machine_lanes`：不是 auto 模式時，在 WSL 裡的機器記憶體一行不標「只有 WSL 這一邊」，「這台共 N 件」只數列得出來的工作。
+  它不給最上層的 `wsl` 與 `lanes.machine`，看板這一側改用 auto 模式才有的 `vitals.wsl` 與 `budget.machine_lanes`：不是 auto 模式時，在 WSL 裡的機器記憶體一行不標「只有 WSL 這一邊」，「共 N 件」只數列得出來的工作。
   Windows 的記憶體也只有 auto 模式才讀得到（`vitals.host`），卡上不顯示它。
 - `pnpm` 只有在 guybeju/myshape 開發看板時才要；`firefox` 只有跑 first mate 這一側的頁面測試時才要（[這一側的 handover](fm-board/spec/handover.markdown) 第 1 節）。
   裝起來用兩個都不需要。
@@ -188,6 +188,8 @@ bin/myshape.sh open
 沒有人看時改成慢慢讀：每個 home 上一次讀完後 900 秒、遠端的 3600 秒，讓卡的期限照常判斷。
 首頁的頁首有一行「用量」，每一個分頁都看得到（窄的畫面上在底部分頁的正上方），按一下打開「用量」面板：這台機器 Claude 帳號的用量與重置時間（[狀態數字](myshape/spec/status-metrics.markdown)）。
 首頁的「機器」分頁每台機器一張卡：資源與 first mate 放在那台上的 task（[machines](myshape/spec/machines.markdown)）。
+卡上的工作照狀態分組：在跑、等你、卡住、等背景或外部、閒著、做完還沒收、狀態不明；沒有工作的組不出現，「閒著」與「做完還沒收」先收起來，按一下打開。
+遠端的 second mate 要等那台也更新到這一版，分頁才看得出它的 agent 現在是不是正在做；在那之前，停著又沒說在等什麼的是「狀態不明」。
 讀數由主 home 的 `bin/fm-board.sh` 在背景讀 `bin/fm-fleet-capacity.sh`，頁面開著時大約每分鐘一次，存在 `state/fm-board/machines.json`；還沒有讀數時分頁寫「還沒讀過各機器的資源；第一次讀取已經開始，稍後就會出現。」。
 一台讀不到時卡上寫「問不到」與原因，留著上一次的數字，分頁鈕帶一個點；剛打開頁面、舊的讀數還沒換新時寫「更新中」。
 這個分頁只給人看；決定派到哪台的仍是 `bin/fm-dispatch-plan.sh machines`（第 6 步），兩者各自讀每台機器。
@@ -246,8 +248,8 @@ bin/fm-board.sh install-rules
 規則是 first mate 的，所以安裝的指令與範本（`fm-board/rules/`）都在 first mate 這一側。
 它們在 guybeju/myshape 的 `adapters/firstmate/fm-board/rules/` 寫，跟著釘住的副本進來。
 
-**確認**：輸出有 `captain.md：新增（v21）` 與 `captain-shared.md：新增（v8）`（已經裝過的是 `已更新` 或 `已是最新`）。
-之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v21）；captain-shared.md 和範本相同（v8）`。
+**確認**：輸出有 `captain.md：新增（v22）` 與 `captain-shared.md：新增（v8）`（已經裝過的是 `已更新` 或 `已是最新`）。
+之後 `bin/fm-board.sh rules` 印出 `規則：captain.md 和範本相同（v22）；captain-shared.md 和範本相同（v8）`。
 裝完重開主 first mate 的 session：規則在下一次 session 開始或下一次壓縮之後才生效（`install-rules` 自己也會印這一句）。
 重開的 session 的啟動摘要裡會有第 5 步說的那一行；服務一直開著時是 `看板服務：在跑`。
 
@@ -343,6 +345,9 @@ bin/fm-board.sh install-rules
   共用規則要跟著退回沒有 `--option` 的版本（[rollout「之後怎麼更新」](fm-board/spec/rollout.markdown)）。
   退回作答帶問題的 SHA-256 之前的看板時不用另外做什麼：舊版不送第七欄，作答照舊套用，只是問題在回答之後改過時，那個答案又會用在新的問題上。
   fork 要退回沒有 guybeju/firstmate#141 的版本時，先退看板，不然看板送去的每一個作答都會被拒絕。
+  退回沒有公布跑分之前的程式時，舊版不讀也不改 `data/myshape/machine-scores.json`，填過跑分的機器又寫「還沒測速」；檔案留著，回到新版時填過的都還在。
+  舊版不認得 `machine score`，用了是用法錯。
+  退回「機器」分頁的工作照狀態分組之前的程式時，`state/fm-board/agents/` 可以留著，舊版不讀。
   退回看板有「機器」分頁之前的程式時，`state/fm-board/machines.json` 與 `state/fm-board/machines.lock/` 可以留著，舊版不讀。
 
 ## 8. 有 second mate 時
