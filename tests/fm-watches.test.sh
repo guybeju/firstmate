@@ -27,8 +27,8 @@ mkdir -p "$GH_DIR"
 # state, merged_at, merge_commit_sha, base, repo, head, names, files, cut, moves}]}
 # with commits in the order they reach the branch. `cut` leaves the last file out
 # of the list only; `moves` changes the head once the list was read; a call whose
-# path matches the expression in $GH_DIR/fails is refused, and one that matches
-# $GH_DIR/hangs gets no answer in time.
+# path matches the expression in $GH_DIR/fails ends with the text in $GH_DIR/says,
+# and one that matches $GH_DIR/hangs gets no answer in time.
 cat > "$FAKEBIN/gh" <<'SH'
 #!/usr/bin/env bash
 set -u
@@ -41,7 +41,7 @@ path=$6 filter=$8 paginate=${9:-}
 hits() { [ -s "$GH_DIR/$1" ] && printf '%s\n' "$path" | grep -qE -f "$GH_DIR/$1"; }
 ! hits hangs || exec sleep 60
 if hits fails; then
-  echo 'HTTP 502' >&2
+  cat "$GH_DIR/says" >&2
   exit 1
 fi
 pages=$(jq -c --arg path "$path" '
@@ -72,7 +72,7 @@ pages=$(jq -c --arg path "$path" '
       $m.pulls[] | select(.number == ($p[4] | tonumber)) | listed | pages($size)
     elif $p[3] == "pulls" then $m.pulls[] | select(.number == ($p[4] | tonumber)) | view
     else empty end' "$GH_DIR/model.json") || exit 1
-[ -n "$pages" ] || { echo 'HTTP 404' >&2; exit 1; }
+[ -n "$pages" ] || { echo '{"message":"Not Found"}'; echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
 [ "$paginate" = --paginate ] || pages=$(printf '%s\n' "$pages" | head -n 1)
 case "$path" in
   *files*)
@@ -97,6 +97,7 @@ forge_new() {  # the branch starts at commit 1
   : > "$GH_DIR/fails"
   : > "$GH_DIR/hangs"
   : > "$GH_DIR/log"
+  echo 'gh: Bad Gateway (HTTP 502)' > "$GH_DIR/says"
   jq -n --arg one "$(sha 1)" '{tip: $one, commits: [{sha: $one, parents: [], files: []}], pulls: []}' > "$GH_DIR/model.json"
 }
 
@@ -723,6 +724,32 @@ test_clear_by_commit_or_number_closes_no_head() {
   pass "--commit and --hit close a hit and clear no head"
 }
 
+test_g2_a_hit_of_a_pull_request_that_is_gone_can_be_closed() {
+  local home url says
+  home=$(new_home gone by-hand)
+  url="https://$REPO/pull/7"
+  forge_new
+  pull 7 open 9 0 .github/x
+  put_paths "$home" w1
+  check "$home"
+  printf 'pulls/7$\n' > "$GH_DIR/fails"
+  for says in 'gh: Bad Gateway (HTTP 502)' 'gh: Bad credentials (HTTP 401)' 'gh: Forbidden (HTTP 403)' \
+    'error connecting to api.github.com' 'gh: (HTTP 404) came before (HTTP 502)'; do
+    printf '%s\n' "$says" > "$GH_DIR/says"
+    RUN=keeper refused "could not be read" "$home" clear w1 --hit 1 --not-applicable --text x
+  done
+  : > "$GH_DIR/fails"
+  model '.pulls = []'
+  keeper_ok "$home" clear w1 --hit 1 --not-applicable --text 'Gone'
+  assert_equals '[0,"Gone"]' "$(get "$home" w1 '[(.clears | length), .hits[0].closed.text]')" "the hit was closed as a cleared head"
+  RUN=keeper refused "close its hit with --hit" "$home" clear w1 "$url" --head "$(sha 9)" --read --text x
+  land 2 1 .github/x
+  pull 7 merged 9 2 .github/x
+  check "$home"
+  assert_contains "$OUT" "was met: hit 2" "the landing of a pull request that was gone passed"
+  pass "G2: --hit closes the hit of a pull request that GitHub does not show, and clears nothing"
+}
+
 # --- check -------------------------------------------------------------------
 
 test_a_direct_push_hits_once_and_its_row_stays() {
@@ -1321,6 +1348,7 @@ else
     test_s3_file_names_are_printed_as_ascii_and_cut \
     test_s6_clear_reads_the_pull_request_itself \
     test_clear_by_commit_or_number_closes_no_head \
+    test_g2_a_hit_of_a_pull_request_that_is_gone_can_be_closed \
     test_a_direct_push_hits_once_and_its_row_stays \
     test_s7_only_the_commit_a_cleared_pr_made_passes \
     test_s7_only_first_parents_are_walked \

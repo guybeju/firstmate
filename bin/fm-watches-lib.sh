@@ -356,22 +356,30 @@ fm_watches_match() {  # <record-lines> <repo> <branch> <pr-url> <head> <files>
 
 # One bounded GET on github.com, ending by FM_WATCHES_DEADLINE (epoch seconds)
 # and within 10 seconds. Prints the answer through <jq filter>, one per page.
+# Returns 44 when GitHub itself answered 404, and another status for every other
+# failure: no answer, a refused login, a server error, or the time being up.
 fm_watches_get() {  # <api-path> <jq-filter> [--paginate]
-  local left
+  local left says rc=0
   left=$((FM_WATCHES_DEADLINE - $(date +%s)))
   [ "$left" -gt 0 ] || return 124
   [ "$left" -le 10 ] || left=10
-  fm_run_timed "$left" env GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
-    gh api --method GET --hostname github.com "$1" --jq "$2" ${3:+"$3"} < /dev/null 2> /dev/null
+  { says=$(fm_run_timed "$left" env GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
+    gh api --method GET --hostname github.com "$1" --jq "$2" ${3:+"$3"} < /dev/null 2>&1 >&3) || rc=$?; } 3>&1
+  [ "$rc" -ne 1 ] || [[ "$says"$'\n' != *"(HTTP 404)"$'\n'* ]] || rc=44
+  return "$rc"
 }
 
 # Read one pull request into FM_WATCHES_PR_STATE (open, closed or merged),
-# FM_WATCHES_PR_HEAD, FM_WATCHES_PR_BASE and FM_WATCHES_PR_COUNT.
+# FM_WATCHES_PR_HEAD, FM_WATCHES_PR_BASE and FM_WATCHES_PR_COUNT. Returns 1 when it
+# could not be read; the state is then "gone" if GitHub answered 404, else empty.
 fm_watches_pr_read() {  # <repo> <number>
-  local fields
+  local fields rc=0
+  FM_WATCHES_PR_STATE=
   FM_WATCHES_ERROR="pull request https://$1/pull/$2 could not be read"
   fields=$(fm_watches_get "repos/${1#*/}/pulls/$2" \
-    '[(if .merged then "merged" else .state end), .head.sha, .base.ref, .changed_files] | @tsv') || return 1
+    '[(if .merged then "merged" else .state end), .head.sha, .base.ref, .changed_files] | @tsv') || rc=$?
+  [ "$rc" -ne 44 ] || FM_WATCHES_PR_STATE=gone
+  [ "$rc" -eq 0 ] || return 1
   IFS=$'\t' read -r FM_WATCHES_PR_STATE FM_WATCHES_PR_HEAD FM_WATCHES_PR_BASE FM_WATCHES_PR_COUNT <<< "$fields"
   [ -n "${FM_WATCHES_PR_COUNT:-}" ] || return 1
   FM_WATCHES_ERROR=

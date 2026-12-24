@@ -50,7 +50,8 @@
 # a trigger must match. It then covers exactly that head and the triggers that
 # matched. --commit clears a landed commit that belongs to no pull request.
 # --hit closes one hit and clears no head; for a pull request it is accepted only
-# when that was closed unmerged or no longer matches.
+# when that was closed unmerged, no longer matches, or is answered with 404 by
+# GitHub, which is safe because a later landing is still compared.
 # retire refuses while a hit is open, closes the row, and moves the record to
 # data/watches/archive/.
 #
@@ -474,14 +475,16 @@ github_pr() {
   fm_watches_url_valid "$1" || fail "not a github.com pull request: $(fm_watches_quote "$1")"
 }
 
-# Read a pull request into PR_REPO, PR_NUMBER and FM_WATCHES_PR_*.
+# Read a pull request into PR_REPO, PR_NUMBER and FM_WATCHES_PR_*, or stop. One
+# that GitHub does not show has the state "gone".
 read_pr() {  # <pr-url>
   github_pr "$1"
   PR_REPO=${1#https://}
   PR_NUMBER=${PR_REPO##*/}
   PR_REPO=${PR_REPO%/pull/*}
   FM_WATCHES_DEADLINE=$(($(date +%s) + 60))
-  fm_watches_pr_read "$PR_REPO" "$PR_NUMBER" || fail "$FM_WATCHES_ERROR; nothing is cleared"
+  fm_watches_pr_read "$PR_REPO" "$PR_NUMBER" || [ "$FM_WATCHES_PR_STATE" = gone ] \
+    || fail "$FM_WATCHES_ERROR; nothing is cleared"
 }
 
 # Compare the pull request just read with REC. Sets KS, the numbers of the
@@ -497,6 +500,7 @@ matching_triggers() {  # <pr-url>
 clearable_head() {  # <id> <pr-url> <sha>
   read_pr "$2"
   [ "$FM_WATCHES_PR_STATE" != closed ] || fail "$2 was closed without a merge; close its hit with --hit"
+  [ "$FM_WATCHES_PR_STATE" != gone ] || fail "GitHub does not show $2; close its hit with --hit"
   [ "$FM_WATCHES_PR_HEAD" = "$3" ] || fail "$3 is not the head of $2, which is $FM_WATCHES_PR_HEAD; read that one"
   matching_triggers "$2"
   [ "$KS" != '[]' ] || fail "no trigger of $1 matches $2; nothing to clear"
@@ -509,7 +513,7 @@ closable_hit() {  # <id> <n>
   [ -n "$k" ] || fail "there is no open hit $2 in $1"
   [ -n "$url" ] || return 0
   read_pr "$url"
-  [ "$FM_WATCHES_PR_STATE" != closed ] || return 0
+  case "$FM_WATCHES_PR_STATE" in closed|gone) return 0 ;; esac
   matching_triggers "$url"
   jq -e --argjson k "$k" 'index($k) == null' <<< "$KS" > /dev/null \
     || fail "hit $2 still matches $url; clear that pull request with --head"
