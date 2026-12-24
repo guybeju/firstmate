@@ -286,6 +286,10 @@
       "audience": "agent-runtime"
     },
     {
+      "path": ".agents/skills/standing-watches/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": ".agents/skills/stow/SKILL.md",
       "audience": "agent-runtime"
     },
