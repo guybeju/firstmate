@@ -69,7 +69,9 @@ firstmate 本身的需求只在上游的文件寫一次，照那裡準備：
   要從手機打開，照 contracts 第 6.2 節「遠端名稱」：在主 home 寫 `config/myshape-remote.json`（這台電腦的 `<電腦>.<tailnet>.ts.net` 名稱與 Tailscale 登入），跑 `bin/myshape.sh restart`，再用 `tailscale serve` 的 HTTP 轉送（`tailscale serve --bg <埠>`）把那個名稱轉到看板的埠；不要用它的 TCP 轉送（`--tcp`、`--tls-terminated-tcp`），那樣看板分不出請求是誰送的（[看板的 handover](myshape/spec/handover.markdown) 第 4 節）。
   沒有這個檔、或檔是空的時只認本機，和以前一樣；檔讀不懂時也只認本機，`state/myshape/service.log` 寫原因。
   手機的網址是把 `bin/myshape.sh open` 印的 `http://127.0.0.1:<埠>` 換成 `https://<名稱>`，`#t=` 之後不變。
-  讓看板執行程式的確認只能在這台 PC 上按：手機上不顯示「確認…」，改寫「只能在 PC 上確認」。
+  有兩件事只在這台 PC 上能做（contracts 第 6.2 節）：
+  讓看板執行程式的確認：手機上不顯示「確認…」，改寫「只能在 PC 上確認」。
+  打開排程某一場結果連結的報告（主 home `data/` 子目錄裡的 `.md` 檔）：手機上只有它的名稱（`data/…`）加「（請在 PC 上打開）」。
 - 遠端 second mate 的機器：只要 `jq`，不需要 `node`（第 8 節）。
 - `quota-axi` 對看板是選用的：主 home 沒有它時，「用量」面板寫「這台機器沒有 quota-axi，看不到 Claude 的用量。」，其他照常（[adapter](fm-board/spec/adapter.markdown) 第 3.1 節）。
   看板只顯示這台機器預設的那一個 Claude 帳號：在 shell 設的 `QUOTA_AXI_CLAUDE_PROFILES` 傳不到看板的 feed，遠端 second mate 那台的帳號也不顯示（[狀態數字](myshape/spec/status-metrics.markdown)「已知的限制」）。
@@ -335,6 +337,7 @@ bin/fm-board.sh install-rules
   退回排程有結束日期之前的程式時，舊版把結束了的排程讀成暫停，下一次存 `data/myshape/schedules.json` 會丟掉 `until`、`ended_notice`、`end_notice` 與 `keep_runs`；回到這一版時，那個排程還是暫停，這幾個設定回到預設。
   退回一場的結果沒有連結、子項目與時長之前的程式時，舊版不顯示它們，下一次存 `data/myshape/schedules.json` 會丟掉每一場的 `link`、`parts` 與 `duration_s`；回到新版時那幾場只剩結果與 note。
   舊版不認得 `schedule close` 的 `--link` 與 `--parts`，用了是用法錯。
+  退回 `schedule close` 不檢查連結之前的程式時，`data/myshape/schedules.json` 裡的東西都不會丟：存下的 `data/…` 報告在舊版的頁面上只是文字，`--link` 又收任何一行；那段時間存下的別的路徑，回到新版後仍照文字顯示，打不開。
   退回排程沒有備註之前的程式時，舊版不顯示備註、通知也不帶它，下一次存 `data/myshape/schedules.json` 會丟掉每個排程的備註；要留著就在退版之前用 `bin/myshape.sh list --json` 抄下來，回到新版再用 `bin/myshape.sh schedule note` 寫回去。
   舊版不認得 `schedule note`，用了是用法錯。
   退回排程有「現在跑一次」之前的程式時，舊版把臨時的場次當成一般的場次，所以開著的那一場接下之後，下一場可能晚開或算成錯過；下一次存 `data/myshape/schedules.json` 會丟掉每一場的 `asked_by`，回到新版時那幾場仍當成一般的場次。
