@@ -276,7 +276,7 @@ test_record_form_is_strict() {
 .hits = [{n: 1, k: 1, at: "now", row: null}]
 .next_n = 2 | .hits = [{n: 1, k: 1, at: "now", row: null, head: "abc"}]
 .clears = [{pr: "https://github.com/acme/other/pull/5", head: "abc", k: [2], verdict: "read", by: "main", at: "now", text: "x"}]
-.clears = [{pr: "https://github.com/acme/other/pull/5", head: "0" * 40, k: [2], verdict: "fine", by: "main", at: "now", text: "x"}]
+.clears = [{pr: "https://github.com/acme/other/pull/5", head: ("0" * 40), k: [2], verdict: "fine", by: "main", at: "now", text: "x"}]
 EDITS
   pass "a record outside the strict form is not valid"
 }

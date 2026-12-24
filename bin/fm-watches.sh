@@ -237,7 +237,7 @@ close_row() {  # <row>
     printf 'this backlog is kept by hand: close the row %s\n' "$1"
     return 0
   fi
-  axi done "$1" || [[ "$AXI_OUT" == *"code: NOT_FOUND"* ]]
+  axi "done" "$1" || [[ "$AXI_OUT" == *"code: NOT_FOUND"* ]]
 }
 
 topic_line() { query '.topic // empty | "\n\ntopic: \(.)"'; }
@@ -405,8 +405,8 @@ command_add() {
   shift
   parse_flags "--title --then --topic --review --paths --path --seen --head-of --person --note" "$@"
   [ -n "$TITLE" ] && [ -n "$THEN" ] && [ -n "$REVIEW" ] || bad_usage "add needs --title, --then and --review"
-  json=$(jq -cn --arg id "$id" --arg title "$TITLE" --arg then "$THEN" --arg topic "$TOPIC" \
-    --argjson triggers "$TRIGGERS" '{v: 1, id: $id, title: $title, then: $then}
+  json=$(jq -cn --arg id "$id" --arg title "$TITLE" --arg todo "$THEN" --arg topic "$TOPIC" \
+    --argjson triggers "$TRIGGERS" '{v: 1, id: $id, title: $title, then: $todo}
       + (if $topic == "" then {} else {topic: $topic} end)
       + {next_k: ($triggers | length + 1), next_n: 1,
          triggers: [$triggers | to_entries[] | {k: (.key + 1)} + .value], hits: [], clears: []}')
@@ -433,18 +433,18 @@ command_edit() {
   load "$id"
   local filter='[.triggers[].k] as $known
     | if all($drops[]; . as $k | any($known[]; . == $k)) then . else error("no such trigger") end
-    | (if $then == "" then . else .then = $then end)
+    | (if $todo == "" then . else .then = $todo end)
     | .next_k as $next
     | .triggers |= map(select(.k | IN($drops[]) | not)) + [$new | to_entries[] | {k: ($next + .key)} + .value]
     | .next_k += ($new | length)'
-  json=$(jq -c --arg then "$THEN" --argjson drops "$DROPS" --argjson new "$TRIGGERS" "$filter" <<< "$REC" 2>/dev/null) \
+  json=$(jq -c --arg todo "$THEN" --argjson drops "$DROPS" --argjson new "$TRIGGERS" "$filter" <<< "$REC" 2>/dev/null) \
     || fail "a trigger to drop does not exist in $id"
   in_memory_ok "$id" "$json"
   fill_seen "$json"
   TRIGGERS=$(jq -c --argjson from "$(query .next_k)" '[.triggers[] | select(.k >= $from) | del(.k)]' <<< "$FILLED")
   lock || fail "$FM_WATCHES_ERROR"
   fits_all_homes "$id" "$FILLED"
-  change "$id" "$filter" --arg then "$THEN" --argjson drops "$DROPS" --argjson new "$TRIGGERS" \
+  change "$id" "$filter" --arg todo "$THEN" --argjson drops "$DROPS" --argjson new "$TRIGGERS" \
     || fail "watch $id is not changed: $FM_WATCHES_ERROR"
   [ -z "$REVIEW" ] || put_watch_row "$id" "$REVIEW"
   printf 'edited: watch %s\n' "$id"
