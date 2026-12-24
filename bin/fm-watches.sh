@@ -666,7 +666,8 @@ unread() {  # <id> <k> <kind> <line>
 # Say that a record was not written.
 not_saved() {  # <id>
   [ "$FM_WATCHES_ERROR" = "too large" ] || { say "watch $1: $FM_WATCHES_ERROR"; return 0; }
-  say_hourly "$1 full" "watch $1: the record is full, and nothing is added until open hits are cleared; look: bin/fm-watches.sh list $1"
+  say_hourly "$1 full" \
+    "watch $1: the record is full until open hits are cleared; look: bin/fm-watches.sh list $1"
 }
 
 # Read through a store for this run, so that two triggers on one branch ask the
@@ -736,7 +737,8 @@ HIT_JQ='
   def add_hit($hit): .next_n as $n | .next_n += 1 | .hits += [{n: $n, k: $k, at: $at, row: null} + $hit];
   def same_open: open_hit and .k == $k and (.pr | same($pr));
   def must_wait: [.triggers[] | select(.kind == "paths") | .k] as $paths
-    | ([.hits[] | select(open_hit and .pr != null and .commit == null and (.k | IN($paths[])))] | length) >= 20
+    | (.hits | map(select(open_hit and .pr != null and .commit == null and (.k | IN($paths[]))))
+      | length) >= 20
       and ((cleared($pr; $head; $k) or any(.hits[]; same_open)) | not);'
 NO_FILES='{"files":[],"more":0}'
 
@@ -782,7 +784,8 @@ walk_commit() {  # <id> <k> <repo> <branch> <commit> <seen>
 # longer than one argument of a command may be.
 watched_files() {  # <k>
   jq -c --argjson k "$1" '[.[] | select(.k == $k) | .files[]]
-    | {files: (.[:5] | map(.[:200] | until((tojson | utf8bytelength) <= 202; .[:-1]))), more: ([length - 5, 0] | max)}' <<< "$FM_WATCHES_MATCHES"
+    | {files: (.[:5] | map(.[:200] | until((tojson | utf8bytelength) <= 202; .[:-1]))),
+       more: ([length - 5, 0] | max)}' <<< "$FM_WATCHES_MATCHES"
 }
 
 walk() {  # <id> <k> <repo> <branch> <seen>
@@ -794,7 +797,8 @@ walk() {  # <id> <k> <repo> <branch> <seen>
   case "$rc" in
     0) ;;
     2)
-      say_hourly "$id $k lost" "watch $id: $seen is no longer on $branch in $repo; read the branch, then drop trigger $k and add it again"
+      say_hourly "$id $k lost" "watch $id: $seen is no longer on $branch in $repo; \
+read the branch, then drop trigger $k and add it again"
       return 0
       ;;
     *) unread "$id" "$k" commits "the new commits of $branch in $repo could not be read"; return 0 ;;
@@ -824,7 +828,7 @@ pr_hit() {  # <id> <k> <pr-url> <head> <watched-files>
 # Compare each open pull request into the branch, once for each head: the ones
 # done are lines "<id> <k> <url> <head>" in state/.watches-compared.
 open_prs() {  # <id> <k> <repo> <branch>
-  local id=$1 k=$2 repo=$3 branch=$4 number head url files rows
+  local id=$1 k=$2 repo=$3 branch=$4 number head url files rows waits
   get_once "repos/${repo#*/}/pulls?state=open&base=$branch&per_page=100" \
     '.[] | [.number, .head.sha] | @tsv' --paginate \
     || { unread "$id" "$k" pulls "the open pull requests into $branch in $repo could not be read"; return 0; }
@@ -834,10 +838,12 @@ open_prs() {  # <id> <k> <repo> <branch>
     url="https://$repo/pull/$number"
     ! grep -qsxF "$id $k $url $head" "$COMPARED" || continue
     ! out_of_time || { unread "$id" "$k" pull ""; return 0; }
-    [ "$(query "$HIT_JQ must_wait" --argjson k "$k" --arg pr "$url" --arg head "$head" --arg at '')" != true ] || {
-      say_hourly "$id $k places" "watch $id: 20 pull requests wait for a read; later ones into $branch in $repo wait until hits are cleared"
+    waits=$(query "$HIT_JQ must_wait" --argjson k "$k" --arg pr "$url" --arg head "$head" --arg at '')
+    if [ "$waits" = true ]; then
+      say_hourly "$id $k places" "watch $id: 20 pull requests wait for a read; \
+later ones into $branch in $repo wait until hits are cleared"
       continue
-    }
+    fi
     { fm_watches_pr_files "$repo" "$number" "$head" "$branch" "$WORK/files" \
       && compare_record "$branch" "$url" "$head" "$WORK/files"; } \
       || { unread "$id" "$k" pull "$FM_WATCHES_ERROR"; continue; }

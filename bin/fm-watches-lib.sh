@@ -294,7 +294,8 @@ fm_watches_home_listed() {
   FM_WATCHES_ERROR="the homes of this machine cannot be listed"
   root=$(fm_firstmate_root_home "$FM_HOME") || return 1
   if [ -e "$root/.fm-secondmate-home" ] || [ -L "$root/.fm-secondmate-home" ]; then
-    FM_WATCHES_ERROR="the secondmate home $(fm_watches_quote "$root" 4096) lost its parent file, so no home above it would read these watches"
+    FM_WATCHES_ERROR="the secondmate home $(fm_watches_quote "$root" 4096) lost its parent file"
+    FM_WATCHES_ERROR+=", so no home above it would read these watches"
     [ -e "$root/.fm-secondmate-parent" ] || return 1
   fi
   [ ! "$root" -ef "$FM_HOME" ] || return 0
