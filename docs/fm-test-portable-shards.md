@@ -20,9 +20,10 @@ That workflow uploads no timing artifact, so the job logs are the only source.
 Each serial hint is the slowest passing `duration_ms` per script across those runs.
 None of the five runs was green as a whole, and in three of them serial shard 4 was cancelled at its 30-minute cap, so its scripts after the cancellation point have samples only from the other two runs.
 One file's passing duration varied by up to about 1.8x between these runs, which is why per-file maxima rather than medians are the packing weights.
-Four serial hints are exceptions.
+Five serial hints are exceptions.
 `tests/fm-test-run.test.sh` (437766 ms) moved here from the parallel lanes on 2026-12-21, and its hint comes from the five runs of the parallel refresh.
 `tests/fm-harness-liveness-drift-live-e2e.test.sh` (1309 ms) and `tests/fm-secondmate-busy-contract-live-e2e.test.sh` (90000 ms) failed in every one of those runs, so they keep their earlier hints, which are above every failed sample.
+`tests/fm-captain-hold-top-home.test.sh` (49038 ms) is newer than those runs, and its hint is its one passing sample, from run [51592129453](https://github.com/guybeju/firstmate/actions/runs/51592129453) of 2026-12-24.
 The native-Windows-only `tests/fm-pi-windows-shell-invocation.test.sh` retains its separate 5121 ms measurement from 2026-09-06T21:02Z instead of a portable capability skip.
 An existing live-capability skip is a portable-runner measurement, not a timing claim for the unavailable live integration.
 Observed maxima provide conservative packing weights, not an upper bound on future durations.

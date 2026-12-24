@@ -779,6 +779,7 @@ tests/fm-calm-pi-extension.test.sh 2150
 tests/fm-calm-pi-queue-retention-live-e2e.test.sh 197
 tests/fm-capacity-auto.test.sh 17713
 tests/fm-capacity.test.sh 7039
+tests/fm-captain-hold-top-home.test.sh 49038
 tests/fm-check-unregister.test.sh 632
 tests/fm-ci-workflow.test.sh 9028
 tests/fm-classify-corr-token.test.sh 23621
