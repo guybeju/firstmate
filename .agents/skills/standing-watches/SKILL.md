@@ -35,6 +35,7 @@ Do not record one for work that has a next step now, which is an ordinary backlo
 A line that says something could not be read is not a hit and not a pass: the check looks again on its next run, and says the same failure at most once an hour.
 Silence therefore means that it looked and found nothing new, or that it said within the last hour that it could not look, so a line that comes back after an hour needs a look at its cause.
 A line that says work is left for the next run needs nothing, unless it keeps coming back.
+While 20 hits of open pull requests of one watch are uncleared, later open pull requests wait and are not listed, so clear those hits first, with `--hit` for a pull request that was closed unmerged.
 When the watch no longer finds its last compared commit on the branch, the history was rewritten: read the branch, then drop the trigger and add it again with `edit`.
 
 ## Who may clear it

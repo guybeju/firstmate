@@ -928,6 +928,96 @@ test_open_pull_requests_are_compared_once_for_each_head() {
   pass "an open PR is compared once for each head, and keeps one open hit"
 }
 
+test_long_names_of_wide_characters_do_not_fill_a_record() {
+  local home i=0
+  home=$(new_home names by-hand)
+  forge_new
+  jq -n '[["\u0001", "\ud83d\ude00", "\"", "\u00e9", "x"][] | . * 190
+    | {filename: (".github/" + .), additions: 1, deletions: 0}]' > "$home/names.json"
+  model '.pulls = [range(1; 21) | {number: ., state: "open", merged_at: null, merge_commit_sha: null, base: "main",
+    repo: "acme/widgets", head: ("a" * 38 + (. + 10 | tostring)), files: $names[0]}]' --slurpfile names "$home/names.json"
+  put_paths "$home" w1
+  while [ "$i" -lt 4 ] && [ "$(get "$home" w1 '.hits | length')" -lt 20 ]; do
+    i=$((i + 1))
+    check "$home"
+  done
+  assert_equals 20 "$(get "$home" w1 '.hits | length')" "20 pull requests with long names did not fit: $OUT"
+  assert_equals '[40,true,true]' "$(get "$home" w1 '[.hits[].files[]] | [
+      ([.[] | select(contains("\u0001")) | length] | min),
+      all(.[]; (tojson | utf8bytelength) <= 202 and startswith(".github/")),
+      any(.[]; length == 198)]')" "the names were cut otherwise"
+  pass "file names are cut by the bytes they take in the record"
+}
+
+# A record with 20 open hits of pull requests 101 to 120, and a head trigger that
+# is cleared.
+full_of_prs() {  # <home> <id> [jq-edit]
+  put "$1" "$2" 'del(.triggers[2]) | .triggers[1].pr = "https://github.com/acme/widgets/pull/120"
+    | .clears = [{pr: .triggers[1].pr, head: "'"$(sha 9)"'", k: [2], verdict: "read", by: "main", at: "x", text: "x"}]
+    | .next_n = 21 | .hits = [range(1; 21) | {n: ., k: 1, at: "x", row: "watch-'"$2"'-hit-1",
+        pr: "https://github.com/acme/widgets/pull/\(. + 100)", head: "'"$(sha 9)"'", files: [".github/x"], more: 0}]
+    | '"${3:-.}"
+}
+
+test_later_pull_requests_wait_while_twenty_are_uncleared() {
+  local home
+  home=$(new_home places by-hand)
+  forge_new
+  pull 7 open 8 0 .github/x
+  pull 101 open 10 0 .github/x .github/y
+  pull 120 open 9 0 README.md
+  full_of_prs "$home" w1
+  check "$home"
+  assert_contains "$OUT" "clear" "a pull request that waits was not told"
+  assert_not_contains "$OUT" "was met" "a hit was recorded beyond the 20 places"
+  assert_equals "[20,\"$(sha 10)\"]" "$(get "$home" w1 '[(.hits | length), .hits[0].head]')" "a listed pull request did not follow its head"
+  assert_no_grep "pull/7 " "$home/state/.watches-compared" "a pull request that waits was marked as compared"
+  silent "$home" "the wait was told twice in an hour"
+  model '(.pulls[] | select(.number == 101) | .state) = "closed"'
+  keeper_ok "$home" clear w1 --hit 1 --not-applicable --text x
+  check "$home"
+  assert_contains "$OUT" "was met: hit 21" "a free place was not used"
+  assert_equals '"https://github.com/acme/widgets/pull/7"' "$(get "$home" w1 '.hits[-1].pr')" "another pull request took the place"
+  full_of_prs "$home" w2 '.hits[19].k = 2'
+  check "$home"
+  assert_contains "$OUT" "watch w2 was met" "the hit of a head trigger took a place"
+  pass "at most 20 open pull requests are listed for a watch; later ones wait and are told once an hour"
+}
+
+test_a_landed_commit_needs_no_place() {
+  local home
+  home=$(new_home landed by-hand)
+  forge_new
+  pull 7 open 8 0 .github/x
+  pull 120 open 9 0 README.md
+  land 2 1 .github/real
+  full_of_prs "$home" w1
+  check "$home"
+  assert_contains "$OUT" "watch w1 was met: hit 21" "the commit was not told"
+  assert_equals "[\"$(sha 2)\",\"$(sha 2)\",21]" "$(get "$home" w1 '[.triggers[0].seen, .hits[-1].commit, (.hits | length)]')" \
+    "the commit was not recorded"
+  pass "a commit that lands is recorded while 20 pull requests are uncleared"
+}
+
+test_a_full_record_is_told_once_an_hour() {
+  local home
+  home=$(new_home full by-hand)
+  forge_new
+  land 2 1 .github/real
+  put_paths "$home" w1 'reduce range(1; 900) as $n (.; if (tojson | length) > 65200 then . else .next_n = $n + 1
+    | .hits += [{n: $n, k: 1, at: "x", row: "watch-w1-hit-1", commit: "'"$(sha 5)"'"}] end)'
+  model '.commits[1].files = [range(5) | {filename: (".github/\(.)" + "x" * 180), additions: 1, deletions: 0}]'
+  check "$home"
+  assert_contains "$OUT" "watch w1: the record is full" "a full record was not told"
+  assert_contains "$OUT" "clear" "the line does not say what to do"
+  assert_equals "\"$(sha 1)\"" "$(get "$home" w1 '.triggers[0].seen')" "seen passed a commit that was not recorded"
+  silent "$home" "a full record was told twice in an hour"
+  keeper_ok "$home" clear w1 --commit "$(sha 5)" --read --text x
+  check "$home"
+  assert_contains "$OUT" "watch w1 was met" "the commit was not recorded once there was room"
+  pass "a full record says once an hour that hits have to be cleared"
+}
+
 test_a_head_trigger_hits_for_each_uncleared_head() {
   local home url
   home=$(new_home head by-hand)
@@ -1239,6 +1329,10 @@ else
     test_a_commit_list_cut_short_is_a_hit \
     test_a_very_large_change_is_recorded \
     test_open_pull_requests_are_compared_once_for_each_head \
+    test_long_names_of_wide_characters_do_not_fill_a_record \
+    test_later_pull_requests_wait_while_twenty_are_uncleared \
+    test_a_landed_commit_needs_no_place \
+    test_a_full_record_is_told_once_an_hour \
     test_a_head_trigger_hits_for_each_uncleared_head \
     test_a_person_reports_a_hit \
     test_two_writers_at_once_lose_nothing \

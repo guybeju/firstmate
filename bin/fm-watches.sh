@@ -64,14 +64,17 @@
 # made by hand can hold changes that its pull request does not, and is passed like
 # any other when that pull request was cleared. A commit whose list of files is not
 # complete is always a hit. It also compares open pull requests into the branch,
-# once for each head, and the pull request of each head-of trigger.
+# once for each head, and the pull request of each head-of trigger. While 20 hits
+# of open pull requests of one watch are uncleared, later ones wait, so that a
+# visitor cannot fill the record; a commit that lands needs no such place.
 # It prints on standard output, at once, one line for each new hit row and for
-# anything it could not write. What it could not read or compare, and work left for
-# the next run, it tells at most once an hour for the same watch, trigger and kind
-# of failure, whichever commit or pull request it was (state/.watches-told; a note
-# that cannot be used silences nothing). When its own time ran out, what it could
-# not read is work left, not a failure. So silence means that it looked and there is
-# nothing new, or that it said within the last hour that it could not look.
+# anything it could not write. What it could not read or compare, work left for the
+# next run, pull requests that wait and a record that is full, it tells at most once
+# an hour for the same watch, trigger and kind of failure, whichever commit or pull
+# request it was (state/.watches-told; a note that cannot be used silences nothing).
+# When its own time ran out, what it could not read is work left, not a failure. So
+# silence means that it looked and there is nothing new, or that it said within the
+# last hour that it could not look.
 # Each run starts after the last watch that the run before finished in its time
 # (state/.watches-last), so a slow one does not keep the others from their turn.
 #
@@ -273,7 +276,7 @@ This row closes by itself when every open hit is cleared.$(topic_line)"
     }
   fi
   change "$id" '(.hits[] | select(open_hit and .row == null and (.n | IN($new[]))) | .row) = $row' \
-    --arg row "$row" --argjson new "[${new// /,}]" || { say "watch $id: $FM_WATCHES_ERROR"; return 0; }
+    --arg row "$row" --argjson new "[${new// /,}]" || { not_saved "$id"; return 0; }
   say "watch $id was met: hit ${new// /, }, backlog row $row; look: bin/fm-watches.sh list $id"
 }
 
@@ -656,6 +659,12 @@ unread() {  # <id> <k> <kind> <line>
   fi
 }
 
+# Say that a record was not written.
+not_saved() {  # <id>
+  [ "$FM_WATCHES_ERROR" = "too large" ] || { say "watch $1: $FM_WATCHES_ERROR"; return 0; }
+  say_hourly "$1 full" "watch $1: the record is full, and nothing is added until open hits are cleared; look: bin/fm-watches.sh list $1"
+}
+
 # Read through a store for this run, so that two triggers on one branch ask the
 # forge once. Sets GOT to the file that holds the answer.
 get_once() {  # <api-path> <jq-filter> [--paginate]
@@ -721,7 +730,10 @@ landed_by() {  # <repo> <branch> <sha>
 
 HIT_JQ='
   def add_hit($hit): .next_n as $n | .next_n += 1 | .hits += [{n: $n, k: $k, at: $at, row: null} + $hit];
-  def same_open: open_hit and .k == $k and (.pr | same($pr));'
+  def same_open: open_hit and .k == $k and (.pr | same($pr));
+  def must_wait: [.triggers[] | select(.kind == "paths") | .k] as $paths
+    | ([.hits[] | select(open_hit and .pr != null and .commit == null and (.k | IN($paths[])))] | length) >= 20
+      and ((cleared($pr; $head; $k) or any(.hits[]; same_open)) | not);'
 NO_FILES='{"files":[],"more":0}'
 
 out_of_time() { [ "$(date +%s)" -ge "$FM_WATCHES_DEADLINE" ]; }
@@ -757,15 +769,16 @@ walk_commit() {  # <id> <k> <repo> <branch> <commit> <seen>
             else add_hit($new) end end
     end' --argjson k "$k" --arg seen "$seen" --arg commit "$commit" --argjson hit "$hit" --arg pr "$LANDED_PR" \
     --arg head "$LANDED_HEAD" --arg note "$note" --argjson files "$files" --arg at "$(now_utc)" \
-    || { say "watch $id: $FM_WATCHES_ERROR"; return 1; }
+    || { not_saved "$id"; return 1; }
   [ "$(query 'any(.triggers[]; .k == $k and .seen == $commit)' --argjson k "$k" --arg commit "$commit")" = true ]
 }
 
-# What a hit keeps of the changed files that trigger k watches: five names and how
-# many more. The whole list can be longer than one argument of a command may be.
+# What a hit keeps of the changed files that trigger k watches: five names, each
+# cut to 200 bytes as the record holds it, and how many more. The whole list can be
+# longer than one argument of a command may be.
 watched_files() {  # <k>
   jq -c --argjson k "$1" '[.[] | select(.k == $k) | .files[]]
-    | {files: (.[:5] | map(.[:200])), more: ([length - 5, 0] | max)}' <<< "$FM_WATCHES_MATCHES"
+    | {files: (.[:5] | map(.[:200] | until((tojson | utf8bytelength) <= 202; .[:-1]))), more: ([length - 5, 0] | max)}' <<< "$FM_WATCHES_MATCHES"
 }
 
 walk() {  # <id> <k> <repo> <branch> <seen>
@@ -801,7 +814,7 @@ pr_hit() {  # <id> <k> <pr-url> <head> <watched-files>
     elif any(.hits[]; same_open) then (.hits[] | select(same_open)) += {head: $head} + $files
     else add_hit({pr: $pr, head: $head} + $files) end' \
     --argjson k "$2" --arg pr "$3" --arg head "$4" --argjson files "$5" --arg at "$(now_utc)" \
-    || { say "watch $1: $FM_WATCHES_ERROR"; return 1; }
+    || { not_saved "$1"; return 1; }
 }
 
 # Compare each open pull request into the branch, once for each head: the ones
@@ -817,6 +830,10 @@ open_prs() {  # <id> <k> <repo> <branch>
     url="https://$repo/pull/$number"
     ! grep -qsxF "$id $k $url $head" "$COMPARED" || continue
     ! out_of_time || { unread "$id" "$k" pull ""; return 0; }
+    [ "$(query "$HIT_JQ must_wait" --argjson k "$k" --arg pr "$url" --arg head "$head" --arg at '')" != true ] || {
+      say_hourly "$id $k places" "watch $id: 20 pull requests wait for a read; later ones into $branch in $repo wait until hits are cleared"
+      continue
+    }
     { fm_watches_pr_files "$repo" "$number" "$head" "$branch" "$WORK/files" \
       && compare_record "$branch" "$url" "$head" "$WORK/files"; } \
       || { unread "$id" "$k" pull "$FM_WATCHES_ERROR"; continue; }
