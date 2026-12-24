@@ -1,0 +1,1031 @@
+#!/usr/bin/env bash
+# Behavioral coverage for standing watches: bin/fm-watches.sh and the shared
+# reader bin/fm-watches-lib.sh. Every home is a throwaway one, and the forge is a
+# fake gh that answers from a model file, records each call, and refuses any call
+# that is not a GET on github.com.
+# shellcheck disable=SC2016 # single quotes hold jq programs and child scripts
+set -u
+
+# shellcheck source=tests/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+command -v jq >/dev/null 2>&1 || { echo "skip: jq not found"; exit 0; }
+command -v tasks-axi >/dev/null 2>&1 || { echo "skip: tasks-axi not found"; exit 0; }
+
+TMP_ROOT=$(fm_test_tmproot fm-watches)
+WATCHES="$ROOT/bin/fm-watches.sh"
+REPO=github.com/acme/widgets
+FAKEBIN=$(fm_fakebin "$TMP_ROOT/fake")
+ln -s /bin/bash "$FAKEBIN/claude"
+export GH_DIR="$TMP_ROOT/gh"
+mkdir -p "$GH_DIR"
+
+# --- the fake forge ----------------------------------------------------------
+
+# model.json: {tip, page, commits: [{sha, parents, files, cut}], pulls: [{number,
+# state, merged_at, merge_commit_sha, base, repo, head, names, files, cut, moves}]}
+# with commits in the order they reach the branch. `cut` leaves the last file out
+# of the list only; `moves` changes the head once the list was read; a call whose
+# path matches the expression in $GH_DIR/fails is refused.
+cat > "$FAKEBIN/gh" <<'SH'
+#!/usr/bin/env bash
+set -u
+printf '%s\n' "${*//$'\n'/ }" | tee -a "$GH_DIR/all" >> "$GH_DIR/log"
+if [ "$1 $2 $3 $4 $5" != "api --method GET --hostname github.com" ] || [ "$7" != --jq ]; then
+  printf 'BAD %s\n' "$*" >> "$GH_DIR/all"
+  exit 9
+fi
+path=$6 filter=$8 paginate=${9:-}
+[ ! -e "$GH_DIR/hangs" ] || exec sleep 60
+if [ -s "$GH_DIR/fails" ] && printf '%s\n' "$path" | grep -qE -f "$GH_DIR/fails"; then
+  echo 'HTTP 502' >&2
+  exit 1
+fi
+pages=$(jq -c --arg path "$path" '
+  def pages($size): . as $all | if length == 0 then []
+    else range(0; length; $size) | $all[. : . + $size] end;
+  def listed: if .cut then .files[:-1] else .files end;
+  def total($field): map(.[$field]) | add // 0;
+  def view: {number, state: (if .state == "open" then "open" else "closed" end),
+    merged: (.merged_at != null), merged_at, merge_commit_sha, changed_files: (.files | length),
+    head: {sha: .head}, base: {ref: .base, repo: {full_name: .repo}}};
+  . as $m | ($m.page // 100) as $size
+  | ($path | split("?")) as [$bare, $q] | ($bare | split("/")) as $p
+  | if $p[3] == "git" then {object: {sha: $m.tip}}
+    elif $p[3] == "compare" then ($p[4] | split("...")) as [$from, $to]
+      | ($m.commits | map(.sha) | index($from)) as $at
+      | ($m.commits | .[(if $at == null then 0 else $at + 1 end):]) as $new
+      | $new | pages($size)
+      | {status: (if $at == null then "diverged" else "ahead" end), total_commits: ($new | length),
+         commits: map({sha, parents: (.parents | map({sha: .}))})}
+    elif $p[3] == "commits" and $p[5] == "pulls" then $p[4] as $sha
+      | [$m.pulls[] | select(.merge_commit_sha == $sha or any(.names[]?; . == $sha)) | view]
+    elif $p[3] == "commits" then $p[4] as $sha
+      | $m.commits[] | select(.sha == $sha) | . as $c | listed | pages($size)
+      | {sha: $sha, files: ., stats: {additions: ($c.files | total("additions")), deletions: ($c.files | total("deletions"))}}
+    elif $p[3] == "pulls" and $p[4] == null then ($q | capture("base=(?<b>[^&]*)").b) as $base
+      | [$m.pulls[] | select(.state == "open" and .base == $base) | view] | pages($size)
+    elif $p[3] == "pulls" and $p[5] == "files" then
+      $m.pulls[] | select(.number == ($p[4] | tonumber)) | listed | pages($size)
+    elif $p[3] == "pulls" then $m.pulls[] | select(.number == ($p[4] | tonumber)) | view
+    else empty end' "$GH_DIR/model.json") || exit 1
+[ -n "$pages" ] || { echo 'HTTP 404' >&2; exit 1; }
+[ "$paginate" = --paginate ] || pages=$(printf '%s\n' "$pages" | head -n 1)
+case "$path" in
+  *files*)
+    jq '(.pulls[] | select(.moves) | .head) |= "f" * 40' "$GH_DIR/model.json" > "$GH_DIR/next"
+    mv "$GH_DIR/next" "$GH_DIR/model.json"
+    ;;
+esac
+printf '%s\n' "$pages" | jq -rc "$filter"
+SH
+chmod +x "$FAKEBIN/gh"
+
+sha() { printf '%040x' "$1"; }
+
+model() {  # <jq-edit> [jq-args...]
+  local edit=$1
+  shift
+  { jq "$@" "$edit" "$GH_DIR/model.json" > "$GH_DIR/next" && mv "$GH_DIR/next" "$GH_DIR/model.json"; } \
+    || fail "the fake forge's model could not be changed: $edit"
+}
+
+forge_new() {  # the branch starts at commit 1
+  : > "$GH_DIR/fails"
+  : > "$GH_DIR/log"
+  jq -n --arg one "$(sha 1)" '{tip: $one, commits: [{sha: $one, parents: [], files: []}], pulls: []}' > "$GH_DIR/model.json"
+}
+
+names_json() { jq -cn '$ARGS.positional | map({filename: ., additions: 1, deletions: 0})' --args "$@"; }
+
+land() {  # <n> <parents: "1" or "1 7"> <file>...: a commit that becomes the tip
+  local n=$1 parents=$2 parent list='[]'
+  shift 2
+  for parent in $parents; do list=$(jq -c --arg p "$(sha "$parent")" '. + [$p]' <<< "$list"); done
+  model '.tip = $sha | .commits += [{sha: $sha, parents: $parents, files: $files}]' \
+    --arg sha "$(sha "$n")" --argjson parents "$list" --argjson files "$(names_json "$@")"
+}
+
+pull() {  # <number> <open|merged|closed> <head n> <merge commit n or 0> <file>...
+  local number=$1 state=$2 head=$3 merge=$4
+  shift 4
+  model '.pulls += [{number: $number, state: (if $state == "open" then "open" else "closed" end),
+      merged_at: (if $state == "merged" then "2026-01-01T00:00:00Z" else null end),
+      merge_commit_sha: $merge, base: "main", repo: "acme/widgets", head: $head, files: $files}]' \
+    --argjson number "$number" --arg state "$state" --arg head "$(sha "$head")" \
+    --arg merge "$(sha "$merge")" --argjson files "$(names_json "$@")"
+}
+
+# --- homes and commands ------------------------------------------------------
+
+# A home whose test is not about rows keeps its backlog by hand: that is quicker.
+new_home() {  # <name> [by-hand]: prints a fresh home
+  local home="$TMP_ROOT/homes/$1"
+  mkdir -p "$home/data" "$home/state" "$home/config"
+  fm_test_tasks_toml "$home/.tasks.toml"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$home/data/backlog.md"
+  [ -z "${2:-}" ] || printf 'manual\n' > "$home/config/backlog-backend"
+  printf '%s\n' "$home"
+}
+
+below() {  # <child> <parent> <id>: bind child to parent, without a registry line
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$2" > "$1/.fm-secondmate-parent"
+  printf '%s\n' "$3" > "$1/.fm-secondmate-home"
+}
+
+listed() {  # <child> <parent> <id>
+  below "$@"
+  printf -- '- %s - test (home: %s; scope: test; projects: none; added 2026-01-01)\n' "$3" "$1" >> "$2/data/secondmates.md"
+}
+
+w() {  # <home> <args...>: run the script; sets OUT and RC
+  local home=$1
+  shift
+  RC=0
+  OUT=$(FM_HOME="$home" PATH="$FAKEBIN:$PATH" "$WATCHES" "$@" 2>&1) || RC=$?
+}
+
+ok() {  # <home> <args...>
+  w "$@"
+  [ "$RC" -eq 0 ] || fail "fm-watches ${*:2} failed ($RC): $OUT"
+}
+
+refused() {  # <text> <home> <args...>: refuses with <text>, and changes no record
+  local text=$1 before after
+  shift
+  before=$(all_records "$1")
+  "${RUN:-w}" "$@"
+  after=$(all_records "$1")
+  [ "$RC" -ne 0 ] || fail "fm-watches ${*:2} was not refused: $OUT"
+  assert_contains "$OUT" "$text" "fm-watches ${*:2} gave another reason"
+  assert_equals "$before" "$after" "a refused fm-watches $2 changed a record"
+}
+
+all_records() { find "$1/data/watches" -name '*.json' -exec cat {} + 2>/dev/null; }
+
+# Run as the session that holds the home's lock: a shell named like a harness.
+keeper() {  # <home> <args...>
+  local home=$1
+  shift
+  RC=0
+  OUT=$(env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$home" PATH="$FAKEBIN:$PATH" "$FAKEBIN/claude" -c '
+    printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+    "$@"
+    exit $?' claude "$WATCHES" "$@" 2>&1) || RC=$?
+}
+
+keeper_ok() {
+  keeper "$@"
+  [ "$RC" -eq 0 ] || fail "fm-watches ${*:2} failed for the keeper ($RC): $OUT"
+}
+
+check() {  # <home>: sets OUT to standard output alone, as the watcher reads it
+  OUT=$(FM_HOME="$1" PATH="$FAKEBIN:$PATH" "$WATCHES" check 2>/dev/null) || true
+}
+
+silent() {  # <home> <why>
+  check "$1"
+  [ -z "$OUT" ] || fail "$2: $OUT"
+}
+
+lib() {  # <home> <expression> [args...]: run one library expression
+  local home=$1 expression=$2
+  shift 2
+  RC=0
+  OUT=$(FM_HOME="$home" PATH="$FAKEBIN:$PATH" bash -c 'set -u; . "$0"; '"$expression" \
+    "$ROOT/bin/fm-watches-lib.sh" "$@" 2>&1) || RC=$?
+}
+
+record() {  # <id> [jq-edit]: a valid record with one trigger of each kind
+  jq -cn --arg id "$1" --arg one "$(sha 1)" '{v: 1, id: $id, title: "Title", then: "Look again",
+    next_k: 4, next_n: 1, triggers: [
+      {k: 1, kind: "paths", repo: "github.com/acme/widgets", branch: "main", paths: [".github/"], seen: $one},
+      {k: 2, kind: "head", pr: "https://github.com/acme/other/pull/5"},
+      {k: 3, kind: "person", text: "The vendor changed its terms"}], hits: [], clears: []}
+    | '"${2:-.}"
+}
+
+put() {  # <home> <id> [jq-edit]
+  mkdir -p "$1/data/watches"
+  record "$2" "${3:-.}" > "$1/data/watches/$2.json"
+  chmod 0600 "$1/data/watches/$2.json"
+}
+
+put_paths() { put "$1" "$2" "del(.triggers[1,2]) | ${3:-.}"; }
+
+get() { jq -c "$3" "$1/data/watches/$2.json"; }  # <home> <id> <filter>
+
+row() { FM_HOME="$1" "$ROOT/bin/fm-tasks-axi.sh" show "$2" --full 2>&1; }  # <home> <row>
+
+# --- the record --------------------------------------------------------------
+
+test_record_form_is_strict() {
+  local home edit
+  home=$(new_home form)
+  put "$home" good
+  lib "$home" 'fm_watches_record_read "$1" good && printf "%s" "$FM_WATCHES_RECORD" | jq -r .id' "$home/data/watches/good.json"
+  assert_equals good "$OUT" "a valid record was not read"
+  while IFS= read -r edit; do
+    [ -n "$edit" ] || continue
+    put "$home" bad "$edit"
+    lib "$home" 'fm_watches_record_read "$1" bad && echo accepted || printf "%s" "$FM_WATCHES_ERROR"' "$home/data/watches/bad.json"
+    assert_equals "unknown field value" "$OUT" "a record was accepted with $edit"
+  done <<'EDITS'
+.extra = 1
+.id = "other"
+.title = "two\nlines"
+.title = "right\u202eto left"
+.title = "line\u2028separator"
+.title = "nul\u0000"
+.title = "x" * 201
+.next_k = 3
+.next_n = 0
+.triggers = []
+.triggers[1].k = 1
+.triggers[0].kind = "hash"
+.triggers[0].kind = "exists"
+.triggers[0].extra = 1
+.triggers[0].seen = "0000001"
+.triggers[0].paths = []
+.triggers[0].paths = ["/etc/passwd"]
+.triggers[0].paths = ["../x"]
+.triggers[0].paths = ["a/../b"]
+.triggers[0].paths = ["a//b"]
+.triggers[0].paths = ["./a"]
+.triggers[0].paths = ["a*b*c"]
+.triggers[0].paths = ["*" * 60]
+.triggers[0].paths = ["a*/"]
+.triggers[0].paths = ["a\u0007b"]
+.triggers[1].pr = "https://github.com/acme/other/issues/5"
+.triggers[1].pr = "https://gitlab.com/acme/other/-/merge_requests/5"
+.triggers[2].text = null
+.topic = "a b"
+.hits = [{n: 1, k: 1, at: "now", row: null}]
+.next_n = 2 | .hits = [{n: 1, k: 1, at: "now", row: null, head: "abc"}]
+.clears = [{pr: "https://github.com/acme/other/pull/5", head: "abc", k: [2], verdict: "read", by: "main", at: "now", text: "x"}]
+.clears = [{pr: "https://github.com/acme/other/pull/5", head: "0" * 40, k: [2], verdict: "fine", by: "main", at: "now", text: "x"}]
+EDITS
+  pass "a record outside the strict form is not valid"
+}
+
+test_s10_repo_and_branch_have_a_strict_form() {
+  local home edit
+  home=$(new_home s10)
+  forge_new
+  while IFS= read -r edit; do
+    put_paths "$home" bad ".triggers[0]$edit"
+    lib "$home" 'fm_watches_record_read "$1" bad && echo accepted || printf "%s" "$FM_WATCHES_ERROR"' "$home/data/watches/bad.json"
+    assert_equals "unknown field value" "$OUT" "a record was accepted with $edit"
+  done <<'EDITS'
+.repo = "acme/widgets"
+.repo = "github.com/acme"
+.repo = "github.com/acme/.."
+.repo = "github.com/-acme/widgets"
+.repo = "github.com/acme/widgets/pull/7?x="
+.repo = "github.com/acme/wid gets"
+.repo = "example.com/acme/widgets"
+.branch = ""
+.branch = "a/../b"
+.branch = "a?b"
+.branch = "a#b"
+.branch = "a%2eb"
+.branch = "-a"
+.branch = "/a"
+.branch = "a/"
+.branch = "a//b"
+.branch = "a b"
+.branch = "$(id)"
+EDITS
+  rm -f "$home/data/watches/bad.json"
+  refused "unknown field value" "$home" add w1 --title T --then L --review 2027-01-31 --paths "$REPO" 'main?x=1' --path a
+  refused "unknown field value" "$home" add w1 --title T --then L --review 2027-01-31 --paths 'github.com/acme/..' main --path a
+  assert_equals "" "$(cat "$GH_DIR/log")" "a refused repo or branch reached the forge"
+  pass "S10: repo and branch have a strict form, checked before any forge call"
+}
+
+test_record_file_must_be_private_whole_and_small() {
+  local home file
+  home=$(new_home file)
+  file="$home/data/watches/w1.json"
+  reason() {
+    lib "$home" 'fm_watches_record_read "$1" w1 && echo accepted || printf "%s" "$FM_WATCHES_ERROR"' "$file"
+    assert_contains "$OUT" "$1" "$2"
+  }
+  put "$home" w1
+  chmod 0644 "$file"
+  reason "not a private file" "a record others can read was accepted"
+  put "$home" w1
+  ln "$file" "$home/data/second-name"
+  reason "not a private file" "a record with a second name was accepted"
+  rm -f "$home/data/second-name"
+  mv "$file" "$home/data/elsewhere"
+  ln -s "$home/data/elsewhere" "$file"
+  reason "not a private file" "a link was accepted"
+  rm -f "$file"
+  put "$home" w1
+  head -c 65537 /dev/zero | tr '\0' ' ' >> "$file"
+  reason "too large" "a record over 64 KiB was accepted"
+  put "$home" w1
+  record w1 >> "$file"
+  reason "not valid JSON" "two documents in one file were accepted"
+  printf '{' > "$file"
+  reason "not valid JSON" "half a document was accepted"
+  put "$home" w1 '.v = 2'
+  reason "written by a newer version" "a newer record was not named as such"
+  pass "a record file must be private, whole, small and of this version"
+}
+
+# --- comparing ---------------------------------------------------------------
+
+matched() {  # <home> <paths-json> <files-json>: prints the result and the names
+  record w1 ".triggers[0].paths = $2" > "$1/data/lines"
+  printf '%s' "$3" > "$1/data/files"
+  lib "$1" 'lines=$(jq -c "{home: \"main\", dir: \"d\", record: .}" "$1")
+    fm_watches_match "$lines" github.com/acme/widgets main "" "" "$2"
+    printf "%s %s" "$FM_WATCHES_RESULT" "$(jq -c "map(.files[])" <<< "$FM_WATCHES_MATCHES")"' "$1/data/lines" "$1/data/files"
+}
+
+test_s2_paths_are_compared_as_text() {
+  local home
+  home=$(new_home compare)
+  expect() {  # <paths> <name> <result>
+    matched "$home" "$1" "[{\"filename\": \"$2\"}]"
+    assert_contains "$OUT" "$3 " "$1 against $2"
+  }
+  expect '[".github/"]' .github/workflows/ci.yml match
+  expect '[".github/"]' .github match
+  expect '[".github/"]' .githubx no-match
+  expect '[".github/"]' docs/.github/x no-match
+  expect '["a/b.sh"]' a/b.sh match
+  expect '["a/b.sh"]' a/bxsh no-match
+  expect '["a/b.sh"]' a/b.sh/c no-match
+  expect '["bin/*.sh"]' bin/x/y.sh match
+  expect '["ab*ba"]' aba no-match
+  expect '["ab*ba"]' abba match
+  expect '["a[b]*"]' ab no-match
+  expect '["$(touch x)"]' '$(touch x)' match
+  matched "$home" '["old/"]' '[{"filename": "new/a", "previous_filename": "old/a"}]'
+  assert_equals 'match ["old/a"]' "$OUT" "a file moved out of a watched folder"
+  pass "S2: a folder also matches an entry with its own name, and paths are plain text"
+}
+
+test_match_results_are_told_apart() {
+  local home head
+  home=$(new_home results)
+  head=$(sha 9)
+  record w1 '.clears = [{pr: "https://github.com/acme/widgets/pull/7", head: "'"$head"'", k: [1], verdict: "read", by: "main", at: "now", text: "x"}]
+    | .next_n = 2 | .hits = [{n: 1, k: 3, at: "now", row: null, text: "x", pr: "https://github.com/acme/widgets/pull/8"}]' > "$home/data/lines"
+  names_json .github/x > "$home/data/files"
+  result() {  # <expected> <repo> <branch> <pr> <head> <files>
+    local expected=$1
+    shift
+    lib "$home" 'lines=$(jq -c "{home: \"main\", dir: \"d\", record: .}" "$1"); shift
+      fm_watches_match "$lines" "$@"
+      printf "%s %s" "$FM_WATCHES_RESULT" "$(jq -c "map([.k, .cleared])" <<< "$FM_WATCHES_MATCHES")"' "$home/data/lines" "$@"
+    assert_equals "$expected" "$OUT" "comparing $*"
+  }
+  result 'no-record []' github.com/acme/none main https://github.com/acme/none/pull/1 "$head" "$home/data/files"
+  result 'no-record []' "$REPO" other https://github.com/acme/widgets/pull/7 "$head" "$home/data/files"
+  result 'files-needed []' "$REPO" main https://github.com/acme/widgets/pull/7 "$head" ''
+  result 'match [[1,true]]' "$REPO" main https://github.com/acme/widgets/pull/7 "$head" "$home/data/files"
+  result 'match [[1,false]]' github.com/ACME/Widgets main https://github.com/acme/widgets/pull/7 "$(sha 8)" "$home/data/files"
+  result 'match [[2,false]]' github.com/acme/other main https://github.com/ACME/other/pull/5 "$head" "$home/data/files"
+  result 'match [[1,false],[3,false]]' "$REPO" main https://github.com/acme/widgets/pull/8 "$head" "$home/data/files"
+  printf 'not json' > "$home/data/files"
+  result 'unreadable []' "$REPO" main https://github.com/acme/widgets/pull/7 "$head" "$home/data/files"
+  pass "no record, no match, a match, a missing list and a failed comparison are told apart"
+}
+
+# --- all homes ---------------------------------------------------------------
+
+read_all() {  # <home>: prints "<home>/<id>" for each record, or the reason
+  lib "$1" 'fm_watches_read_all && { printf "%s" "$FM_WATCHES_RECORDS" | jq -r ".home + \"/\" + .record.id"
+      printf "skipped: %s\n" ${FM_WATCHES_SKIPPED[@]+"${FM_WATCHES_SKIPPED[@]}"}; } || printf "%s" "$FM_WATCHES_ERROR"'
+}
+
+test_s1_every_home_and_always_the_own_one_is_read() {
+  local main mate stray
+  main=$(new_home s1-main)
+  mate=$(new_home s1-mate)
+  stray=$(new_home s1-stray)
+  listed "$mate" "$main" mate
+  below "$stray" "$main" stray
+  printf -- '- far - test (host: elsewhere; root: /srv/far; home: /srv/far; scope: test; projects: none; added 2026-01-01)\n' >> "$main/data/secondmates.md"
+  put "$main" in-main
+  put "$mate" in-mate
+  put "$stray" in-stray
+  read_all "$main"
+  assert_equals "main/in-main mate/in-mate skipped: far" "$(tr '\n' ' ' <<< "$OUT" | sed 's/ $//')" "the main home read other records"
+  read_all "$stray"
+  assert_contains "$OUT" "stray/in-stray" "a home its parent does not list did not read its own records"
+  assert_contains "$OUT" "mate/in-mate" "a home its parent does not list did not read the others"
+  refused "not in its parent's registry" "$stray" add w1 --title T --then L --review 2027-01-31 --person P
+  refused "not in its parent's registry" "$stray" arm
+  assert_absent "$stray/state/watches.check.sh" "an unlisted home was armed"
+  pass "S1: own records are always read, and a home nobody else reads may not add or arm"
+}
+
+test_a_broken_record_anywhere_is_named() {
+  local main mate
+  main=$(new_home broken-main)
+  mate=$(new_home broken-mate)
+  listed "$mate" "$main" mate
+  put "$mate" fine
+  printf '{' > "$mate/data/watches/fine.json"
+  read_all "$main"
+  assert_contains "$OUT" "$mate/data/watches/fine.json" "the broken record was not named"
+  assert_contains "$OUT" "not valid JSON" "the reason is missing"
+  rm -f "$mate/data/watches/fine.json"
+  put "$mate" Bad_Name
+  read_all "$main"
+  assert_contains "$OUT" "Bad_Name" "a record with an unusable name was passed over"
+  rm -f "$mate/data/watches/Bad_Name.json"
+  rmdir "$mate/data/watches"
+  ln -s "$main/data" "$mate/data/watches"
+  read_all "$main"
+  assert_contains "$OUT" "mate" "a linked folder was read as a folder"
+  pass "a record or folder that cannot be read is an error that names it"
+}
+
+test_s8_writer_keeps_the_readers_limits() {
+  local main mate i
+  main=$(new_home s8-main by-hand)
+  mate=$(new_home s8-mate by-hand)
+  listed "$mate" "$main" mate
+  forge_new
+  many() { jq -cn --argjson n "$1" '[range($n) | "p\(.)"]'; }
+  put_paths "$mate" other ".triggers[0].paths = $(many 499)"
+  ok "$main" add fits --title T --then L --review 2027-01-31 --paths "$REPO" main --path a
+  refused "500 watched paths" "$main" add over --title T --then L --review 2027-01-31 --paths "$REPO" main --path a
+  RUN=keeper refused "500 watched paths" "$main" edit fits --paths "$REPO" main --path b
+  ok "$main" add elsewhere --title T --then L --review 2027-01-31 --paths github.com/acme/third main --path a
+  put_paths "$mate" other ".triggers[0].paths = $(many 501)"
+  read_all "$main"
+  assert_contains "$OUT" "500 watched paths" "the reader passed over its own limit"
+  rm -f "$mate/data/watches/other.json"
+  i=0
+  while [ "$i" -lt 98 ]; do
+    i=$((i + 1))
+    put "$main" "n$i"
+  done
+  refused "100 records" "$main" add over --title T --then L --review 2027-01-31 --person P
+  put "$main" over
+  read_all "$main"
+  assert_contains "$OUT" "100 records" "the reader took 101 records"
+  put_paths "$mate" big '.triggers[0].paths = [range(337) | tostring | ("0" * (190 - length)) + .]'
+  RUN=keeper refused "too large" "$mate" edit big --person "$(printf '%0200d' 0)" --person "$(printf '%0200d' 1)"
+  pass "S8: add and edit refuse what a reader would refuse"
+}
+
+# --- add, edit, retire -------------------------------------------------------
+
+test_add_writes_a_private_record_and_one_row() {
+  local home shown
+  home=$(new_home add)
+  forge_new
+  land 2 1 README.md
+  ok "$home" add ci --title 'CI changed (again)' --then 'Read it' --review 2027-01-31 --topic my-topic \
+    --paths "$REPO" main --path .github/ --path 'bin/*.sh' --note 'why' --head-of "https://$REPO/pull/3" --person 'Terms change'
+  assert_equals 600 "$(stat -c %a "$home/data/watches/ci.json" 2>/dev/null || stat -f %Lp "$home/data/watches/ci.json")" "the record is not private"
+  assert_equals "ci.json" "$(ls -A "$home/data/watches")" "a temporary file was left behind"
+  assert_equals "[\"paths\",\"$(sha 2)\",\"why\",[\".github/\",\"bin/*.sh\"]]" \
+    "$(get "$home" ci '.triggers[0] | [.kind, .seen, .text, .paths]')" "the paths trigger was not written"
+  assert_equals '[4,1,[1,2,3]]' "$(get "$home" ci '[.next_k, .next_n, [.triggers[].k]]')" "the triggers are not numbered"
+  shown=$(row "$home" watch-ci)
+  assert_contains "$shown" 'held: yes' "the row is not held"
+  assert_contains "$shown" 'hold_kind: parked' "the row is not parked"
+  assert_contains "$shown" 'hold_until: 2027-01-31' "the row has another date"
+  assert_contains "$shown" 'body: "review the watch, then set a new date' "the row's body starts otherwise"
+  assert_contains "$shown" 'data/watches/ci.json' "the row does not point at the record"
+  assert_contains "$shown" '\n\ntopic: my-topic"' "the row is not tagged to the topic"
+  refused "is or was in use" "$home" add ci --title T --then L --review 2027-01-31 --person P
+  refused "--review takes a date" "$home" add other --title T --then L --review 2027-02-30 --person P
+  printf 'git/ref\n' > "$GH_DIR/fails"
+  refused "tip of main" "$home" add other --title T --then L --review 2027-01-31 --paths "$REPO" main --path a
+  pass "add writes a private record and one parked row that points at it"
+}
+
+test_edit_never_changes_a_trigger_in_place() {
+  local home
+  home=$(new_home edit)
+  forge_new
+  ok "$home" add w1 --title T --then L --review 2027-01-31 --person first --person second
+  keeper_ok "$home" edit w1 --drop 2 --paths "$REPO" main --path new/ --review 2027-03-01 --then 'Look twice'
+  assert_equals '[4,"Look twice",[1,3],["new/"]]' "$(get "$home" w1 '[.next_k, .then, [.triggers[].k], .triggers[1].paths]')" "edit wrote something else"
+  assert_contains "$(row "$home" watch-w1)" 'hold_until: 2027-03-01' "the review date did not move"
+  RUN=keeper refused "does not exist" "$home" edit w1 --drop 2
+  RUN=keeper refused "unknown field value" "$home" edit w1 --drop 1 --drop 3
+  pass "edit gives a new trigger a new number and never reuses one"
+}
+
+test_retire_closes_the_row_and_archives() {
+  local home
+  home=$(new_home retire)
+  ok "$home" add w1 --title T --then L --review 2027-01-31 --person P
+  ok "$home" hit w1 --trigger 1 --text 'It happened'
+  RUN=keeper refused "open hit" "$home" retire w1
+  assert_contains "$(row "$home" watch-w1)" 'state: queued' "a refused retire closed the row"
+  keeper_ok "$home" clear w1 --hit 1 --read --text 'Looked'
+  keeper_ok "$home" retire w1
+  assert_contains "$(row "$home" watch-w1)" 'state: done' "retire left the row open"
+  assert_absent "$home/data/watches/w1.json" "the retired record is still live"
+  assert_present "$home/data/watches/archive/w1.json" "the retired record is gone"
+  refused "is or was in use" "$home" add w1 --title T --then L --review 2027-01-31 --person P
+  pass "retire refuses with an open hit, closes the row and archives the record"
+}
+
+test_s5_only_the_keeping_session_judges() {
+  local home
+  home=$(new_home s5 by-hand)
+  forge_new
+  pull 7 open 9 0 .github/x
+  put_paths "$home" w1
+  judge() {  # <text>
+    refused "$1" "$home" clear w1 "https://$REPO/pull/7" --head "$(sha 9)" --read --text x
+    refused "$1" "$home" edit w1 --then other
+    refused "$1" "$home" retire w1
+  }
+  judge "session lock"
+  printf '1\n' > "$home/state/.lock"
+  judge "session lock"
+  export FM_SUPERVISION_ACTOR=branch
+  judge "supervision branch"
+  assert_equals 6 "$RC" "the branch was refused with another status"
+  FM_HOME="$home" "$ROOT/bin/fm-afk-contract.sh" enter --words 'gone' >/dev/null 2>&1 || fail "no away record"
+  ok "$home" clear w1 "https://$REPO/pull/7" --head "$(sha 9)" --read --text x
+  unset FM_SUPERVISION_ACTOR
+  assert_equals 1 "$(get "$home" w1 '.clears | length')" "the branch could not clear while the captain is away"
+  pass "S5: clear, edit and retire need the home's own session, or the branch while away"
+}
+
+test_record_text_runs_nothing_and_opens_nothing() {
+  local home text
+  home=$(new_home hostile by-hand)
+  forge_new
+  text='$(touch '"$home"'/ran) `id` ; ../../x ********'
+  ok "$home" add w2 --title "$text" --then "$text" --review 2027-01-31 --person "$text" \
+    --paths "$REPO" main --path '$(touch ran)/' --note "$text"
+  ok "$home" hit w2 --trigger 1 --text "$text"
+  land 2 1 '$(touch ran)/x'
+  check "$home"
+  ok "$home" list
+  assert_absent "$home/ran" "text of a record was run"
+  assert_absent "$PWD/ran" "a path of a record was run"
+  assert_not_contains "$OUT" "uid=" "a command in a record was run"
+  assert_absent "$home/data/watches/x.json" "a record was made from its text"
+  refused "watch id" "$home" add ../../x --title T --then L --review 2027-01-31 --person P
+  refused "watch id" "$home" list ../../backlog
+  RUN=keeper refused "watch id" "$home" retire ../w1
+  refused "unknown field value" "$home" add w3 --title $'a\033[31mb' --then L --review 2027-01-31 --person P
+  assert_not_contains "$OUT" $'\033' "a control code was printed"
+  pass "text of a record is never run, opened or printed raw"
+}
+
+test_s3_file_names_are_printed_as_ascii_and_cut() {
+  local home long
+  home=$(new_home s3 by-hand)
+  forge_new
+  long=$(printf '%0300d' 0)
+  # U+202E, U+0085, U+2028, an escape code, U+1F600 and U+00E9, as bytes.
+  land 2 1 $'.github/\342\200\256evil\302\205\342\200\250\033[31m\360\237\230\200\303\251' ".github/$long"
+  put_paths "$home" w1
+  check "$home"
+  assert_contains "$OUT" "was met" "the commit was not a hit"
+  ok "$home" list w1
+  assert_contains "$OUT" '".github/\u202eevil\u0085\u2028\u001b[31m\ud83d\ude00\u00e9"' "the name is not written in ASCII"
+  assert_not_contains "$OUT" "$(printf '%0193d' 0)" "a long name was not cut"
+  assert_equals "" "$(LC_ALL=C tr -d '\n\040-\176' <<< "$OUT")" "the output holds other bytes than printable ASCII"
+  pass "S3: file names are printed as ASCII, at most 200 characters"
+}
+
+# --- clear -------------------------------------------------------------------
+
+test_s6_clear_reads_the_pull_request_itself() {
+  local home url
+  home=$(new_home s6 by-hand)
+  url="https://$REPO/pull/7"
+  forge_new
+  pull 7 open 9 0 .github/x
+  pull 8 open 8 0 README.md
+  pull 9 closed 7 0 .github/x
+  pull 10 merged 6 5 .github/x
+  put_paths "$home" w1
+  no() { RUN=keeper refused "$1" "$home" clear w1 "${@:2}" --read --text x; }
+  no "40 hex" "$url" --head 0000009
+  no "is not the head" "$url" --head "$(sha 8)"
+  no "no trigger" "https://$REPO/pull/8" --head "$(sha 8)"
+  no "closed without a merge" "https://$REPO/pull/9" --head "$(sha 7)"
+  no "is not the head" "https://$REPO/pull/10" --head "$(sha 5)"
+  no "not a github.com pull request" "https://$REPO/issues/7" --head "$(sha 9)"
+  model '(.pulls[] | select(.number == 7)).cut = true'
+  no "could not be read in full" "$url" --head "$(sha 9)"
+  model '(.pulls[] | select(.number == 7)) |= (del(.cut) | .moves = true)'
+  no "could not be read in full" "$url" --head "$(sha 9)"
+  model '(.pulls[] | select(.number == 7)) |= (del(.moves) | .head = "'"$(sha 9)"'")'
+  printf 'pulls/7$\n' > "$GH_DIR/fails"
+  no "could not be read" "$url" --head "$(sha 9)"
+  : > "$GH_DIR/fails"
+  keeper_ok "$home" clear w1 "$url" --head "$(sha 9)" --read --text 'Fine'
+  keeper_ok "$home" clear w1 "https://$REPO/pull/10" --head "$(sha 6)" --not-applicable --text 'Fine'
+  assert_equals "[[\"$(sha 9)\",[1],\"read\",\"main\"],[\"$(sha 6)\",[1],\"not-applicable\",\"main\"]]" \
+    "$(get "$home" w1 '[.clears[] | [.head, .k, .verdict, .by]]')" "the clears were recorded otherwise"
+  pass "S6: clear takes only the head and the whole file list it reads itself"
+}
+
+test_clear_by_commit_or_number_closes_no_head() {
+  local home
+  home=$(new_home by-number)
+  forge_new
+  land 2 1 .github/x
+  pull 7 open 9 0 .github/x
+  put_paths "$home" w1
+  check "$home"
+  no() { RUN=keeper refused "$1" "$home" clear w1 "${@:2}" --read --text x; }
+  no "40 hex" --commit 0000002
+  no "no open hit" --commit "$(sha 3)"
+  no "no open hit" --hit 9
+  assert_equals "[[1,\"$(sha 2)\",null],[2,null,\"https://$REPO/pull/7\"]]" "$(get "$home" w1 '[.hits[] | [.n, .commit, .pr]]')" "the check found something else"
+  no "still matches" --hit 2
+  keeper_ok "$home" clear w1 --commit "$(sha 2)" --read --text 'Looked'
+  assert_contains "$OUT" "open hits left: 1" "the count is wrong"
+  model '.pulls[0].state = "closed"'
+  keeper_ok "$home" clear w1 --hit 2 --not-applicable --text 'Closed'
+  assert_equals '[0,2]' "$(get "$home" w1 '[(.clears | length), ([.hits[] | select(.closed)] | length)]')" "a hit was closed as a cleared head"
+  assert_contains "$(row "$home" watch-w1-hit-1)" 'state: done' "the row of closed hits is still open"
+  pass "--commit and --hit close a hit and clear no head"
+}
+
+# --- check -------------------------------------------------------------------
+
+test_a_direct_push_hits_once_and_its_row_stays() {
+  local home
+  home=$(new_home push)
+  forge_new
+  put_paths "$home" w1 '.topic = "my-topic"'
+  silent "$home" "nothing changed, but the check spoke"
+  land 2 1 README.md
+  silent "$home" "an unwatched file hit"
+  assert_equals "\"$(sha 2)\"" "$(get "$home" w1 '.triggers[0].seen')" "seen did not pass an unwatched commit"
+  land 3 2 .github/x
+  land 4 3 .github/y
+  check "$home"
+  assert_equals "watches: watch w1 was met: hit 1, 2, backlog row watch-w1-hit-1; look: bin/fm-watches.sh list w1" "$OUT" "the hits were not reported together"
+  silent "$home" "the hits were reported twice"
+  assert_equals "[\"$(sha 4)\",[[\"$(sha 3)\",null],[\"$(sha 4)\",null]]]" "$(get "$home" w1 '[.triggers[0].seen, [.hits[] | [.commit, .pr]]]')" "the hits were not recorded"
+  assert_contains "$(row "$home" watch-w1-hit-1)" 'hold_kind: parked' "the row is not parked"
+  assert_contains "$(row "$home" watch-w1-hit-1)" 'hold_until: "-"' "the row waits for a date"
+  assert_contains "$(row "$home" watch-w1-hit-1)" 'topic: my-topic' "the row is not tagged to the topic"
+  land 5 4 .github/z
+  check "$home"
+  assert_contains "$OUT" "hit 3, backlog row watch-w1-hit-1" "a further hit did not join the open row"
+  ok "$home" list w1
+  assert_contains "$OUT" "clear w1 --commit $(sha 3)" "list does not say how to clear"
+  pass "a direct push is a hit, told once, with one row that stays"
+}
+
+test_s7_only_the_commit_a_cleared_pr_made_passes() {
+  local home clear
+  home=$(new_home s7 by-hand)
+  clear='.clears = [{pr: "https://github.com/ACME/widgets/pull/7", head: "'"$(sha 9)"'", k: [1], verdict: "read", by: "main", at: "now", text: "x"}]'
+  one() {  # <hits expected> <why> <model-edit>
+    forge_new
+    land 2 "1 9" .github/x
+    pull 7 merged 9 2 .github/x
+    model "$3"
+    rm -f "$home/data/watches/w1.json"
+    put_paths "$home" w1 "${4:-$clear}"
+    check "$home"
+    assert_equals "$1" "$(get "$home" w1 '.hits | length')" "$2 ($OUT)"
+    assert_equals "\"$(sha 2)\"" "$(get "$home" w1 '.triggers[0].seen')" "$2: seen did not move"
+  }
+  one 0 "a PR cleared at its merged head hit" .
+  one 1 "a PR cleared at an earlier head passed" '.pulls[0].head = "'"$(sha 8)"'"'
+  one 1 "a PR into another branch passed" '.pulls[0].base = "other"'
+  one 1 "a PR of another repository passed" '.pulls[0].repo = "fork/widgets"'
+  one 1 "a PR that is not merged passed" '.pulls[0].merged_at = null'
+  one 1 "a commit that merely lies on a PR's branch passed" '.pulls[0] |= (.merge_commit_sha = "'"$(sha 3)"'" | .names = ["'"$(sha 2)"'"])'
+  one 1 "a clear of another trigger counted" . "$clear | .clears[0].k = [2]"
+  pass "S7: seen passes a watched change only at the merge commit of a cleared PR"
+}
+
+test_s7_only_first_parents_are_walked() {
+  local home
+  home=$(new_home first-parent by-hand)
+  forge_new
+  put_paths "$home" w1
+  land 8 1 .github/side
+  land 2 "1 8" README.md
+  silent "$home" "a commit of the merged side branch was compared"
+  assert_equals "\"$(sha 2)\"" "$(get "$home" w1 '.triggers[0].seen')" "seen did not reach the tip"
+  assert_no_grep "commits/$(sha 8)" "$GH_DIR/log" "a second parent was read"
+  forge_new
+  land 8 1 .github/side
+  land 2 "7 1" README.md
+  put_paths "$home" w2
+  rm -f "$home/data/watches/w1.json"
+  check "$home"
+  assert_contains "$OUT" "watch w2" "a rewritten branch was passed over"
+  assert_contains "$OUT" "no longer on" "the reason is missing"
+  assert_equals "\"$(sha 1)\"" "$(get "$home" w2 '.triggers[0].seen')" "seen moved on a branch it is not part of"
+  pass "S7: the walk follows first parents, and says when seen left the branch"
+}
+
+test_a_long_backlog_is_finished_over_several_runs() {
+  local home i
+  home=$(new_home long by-hand)
+  forge_new
+  model '.page = 2'
+  i=1
+  while [ "$i" -lt 8 ]; do
+    i=$((i + 1))
+    land "$i" "$((i - 1))" .github/a .github/b .github/c
+  done
+  put_paths "$home" w1
+  check "$home"
+  assert_equals "[\"$(sha 6)\",5,3]" "$(get "$home" w1 '[.triggers[0].seen, (.hits | length), (.hits[0].files | length)]')" "the first run compared something else"
+  assert_contains "$OUT" "2 commits" "the work left over was not told"
+  check "$home"
+  assert_equals "[\"$(sha 8)\",7]" "$(get "$home" w1 '[.triggers[0].seen, (.hits | length)]')" "the backlog was not finished"
+  silent "$home" "a finished backlog still spoke"
+  pass "a long backlog is finished over several runs, each moving seen on"
+}
+
+test_every_failure_of_the_check_prints_a_line() {
+  local home seen
+  home=$(new_home failures by-hand)
+  forge_new
+  land 2 1 .github/x
+  put_paths "$home" w1
+  seen="\"$(sha 1)\""
+  says() {  # <failing path> <text>
+    printf '%s\n' "$1" > "$GH_DIR/fails"
+    check "$home"
+    : > "$GH_DIR/fails"
+    assert_contains "$OUT" "$2" "a failing $1 was silent"
+  }
+  says 'git/ref' "tip of main"
+  says 'compare/' "new commits"
+  says 'commits/[0-9a-f]*[?]' "commit $(sha 2)"
+  says 'commits/.*/pulls' "commit $(sha 2)"
+  assert_equals "$seen" "$(get "$home" w1 '.triggers[0].seen')" "seen passed a commit that was not read"
+  pull 7 open 9 0 .github/x
+  says 'pulls[?]' "open pull requests"
+  says 'pulls/7/files' "pull/7"
+  says 'pulls/7$' "pull/7"
+  model '.pulls[0].cut = true'
+  check "$home"
+  assert_contains "$OUT" "pull/7 could not be read in full" "a short list was silent"
+  model 'del(.pulls[0].cut)'
+  check "$home"
+  assert_equals 1 "$(get "$home" w1 '[.hits[] | select(.pr)] | length')" "a list once cut short was taken as compared"
+  put "$home" w1 'del(.triggers[0,2])'
+  says 'pulls/5' "other/pull/5"
+  printf '{' > "$home/data/watches/w1.json"
+  check "$home"
+  assert_contains "$OUT" "not valid JSON" "a broken record was silent"
+  rm -f "$home/data/watches/w1.json"
+  silent "$home" "an empty folder is not a failure"
+  rmdir "$home/data/watches"
+  check "$home"
+  assert_contains "$OUT" "data/watches" "a missing folder was silent"
+  pass "every failure of the check prints a line on standard output"
+}
+
+test_a_commit_list_cut_short_is_a_hit() {
+  local home
+  home=$(new_home cut by-hand)
+  forge_new
+  land 2 1 README.md .github/x
+  model '.commits[1].cut = true'
+  put_paths "$home" w1
+  check "$home"
+  assert_contains "$OUT" "was met" "a commit with a short list passed"
+  assert_equals "[\"$(sha 2)\",[],null]" "$(get "$home" w1 '.hits[0] | [.commit, .files, .pr]')" "the hit was recorded otherwise"
+  pass "a commit whose file list is cut short counts as a hit"
+}
+
+test_open_pull_requests_are_compared_once_for_each_head() {
+  local home
+  home=$(new_home open by-hand)
+  forge_new
+  model '.page = 1'
+  pull 6 open 8 0 README.md
+  pull 7 open 9 0 README.md .github/x
+  put_paths "$home" w1
+  check "$home"
+  assert_contains "$OUT" "hit 1, backlog row watch-w1-hit-1" "an open PR did not hit"
+  : > "$GH_DIR/log"
+  silent "$home" "an open PR was told twice"
+  assert_no_grep "/files" "$GH_DIR/log" "a head that was compared is read again"
+  model '.pulls[1].head = "'"$(sha 10)"'"'
+  silent "$home" "a new head of a PR with an open hit was told again"
+  assert_equals "[1,\"$(sha 10)\"]" "$(get "$home" w1 '[(.hits | length), .hits[0].head]')" "the open hit did not follow the head"
+  keeper_ok "$home" clear w1 "https://$REPO/pull/7" --head "$(sha 10)" --read --text x
+  silent "$home" "a cleared head hit"
+  model '.pulls[1].head = "'"$(sha 11)"'"'
+  check "$home"
+  assert_contains "$OUT" "hit 2" "a new head after the clear passed"
+  land 2 1 .github/x
+  model '.pulls[1] |= (.state = "closed" | .merged_at = "x" | .merge_commit_sha = "'"$(sha 2)"'")'
+  silent "$home" "the merge of a PR with an open hit was told again"
+  assert_equals "[2,\"$(sha 2)\"]" "$(get "$home" w1 '[(.hits | length), .hits[1].commit]')" "the open hit does not name the merge"
+  pass "an open PR is compared once for each head, and keeps one open hit"
+}
+
+test_a_head_trigger_hits_for_each_uncleared_head() {
+  local home url
+  home=$(new_home head by-hand)
+  url="https://$REPO/pull/7"
+  forge_new
+  pull 7 open 9 0 README.md
+  put "$home" w1 'del(.triggers[0,2]) | .triggers[0].pr = "'"$url"'"'
+  check "$home"
+  assert_contains "$OUT" "hit 1" "a watched PR did not hit"
+  silent "$home" "the same head was told twice"
+  keeper_ok "$home" clear w1 "$url" --head "$(sha 9)" --read --text x
+  silent "$home" "a cleared head hit"
+  model '.pulls[0] |= (.state = "closed" | .merged_at = "x")'
+  silent "$home" "the merge at the cleared head hit"
+  model '.pulls[0].head = "'"$(sha 10)"'"'
+  check "$home"
+  assert_contains "$OUT" "hit 2" "a merge at another head passed"
+  put "$home" w2 'del(.triggers[0,2]) | .triggers[0].pr = "https://github.com/acme/widgets/pull/8"'
+  pull 8 closed 5 0 README.md
+  silent "$home" "a PR closed without a merge hit"
+  pass "a head trigger hits once for each head that was not cleared"
+}
+
+test_a_person_reports_a_hit() {
+  local home url
+  home=$(new_home person by-hand)
+  url="https://$REPO/pull/7"
+  forge_new
+  pull 7 open 9 0 README.md
+  put "$home" w1
+  refused "not a person trigger" "$home" hit w1 --trigger 1 --text x
+  refused "not a github.com pull request" "$home" hit w1 --trigger 3 --text x --pr https://example.com/x
+  ok "$home" hit w1 --trigger 3 --text 'New terms' --pr "$url"
+  assert_contains "$OUT" "backlog row watch-w1-hit-1" "the hit has no row"
+  RUN=keeper refused "still matches" "$home" clear w1 --hit 1 --read --text x
+  keeper_ok "$home" clear w1 "$url" --head "$(sha 9)" --read --text 'Read'
+  assert_equals '[[3],"Read"]' "$(get "$home" w1 '[.clears[0].k, .hits[0].closed.text]')" "the clear was recorded otherwise"
+  pass "a person's hit can name a pull request, which is then cleared at its head"
+}
+
+test_two_writers_at_once_lose_nothing() {
+  local home
+  home=$(new_home writers by-hand)
+  put "$home" w1
+  many() {  # <name>: four hits, one after the other
+    local i=0
+    while [ "$i" -lt 4 ]; do
+      i=$((i + 1))
+      FM_HOME="$home" "$WATCHES" hit w1 --trigger 3 --text "$1 $i" >> "$home/$1.log" 2>&1
+    done
+  }
+  many left | many right
+  assert_equals '[8,8,8,9]' "$(get "$home" w1 '[(.hits | length), ([.hits[].n] | unique | length), ([.hits[].text] | unique | length), .next_n]')" \
+    "a hit was lost: $(cat "$home/left.log" "$home/right.log")"
+  assert_equals "w1.json" "$(ls -A "$home/data/watches")" "a temporary file was left behind"
+  pass "two writers at once lose nothing"
+}
+
+test_two_checks_at_once_record_a_commit_once() {
+  local home
+  home=$(new_home two-checks by-hand)
+  forge_new
+  land 2 1 .github/a
+  land 3 2 .github/b
+  land 4 3 .github/c
+  put_paths "$home" w1
+  one_check() { FM_HOME="$home" PATH="$FAKEBIN:$PATH" "$WATCHES" check > "$home/$1.log" 2>&1; }
+  one_check left | one_check right
+  assert_equals "[\"$(sha 4)\",3,3]" "$(get "$home" w1 '[.triggers[0].seen, (.hits | length), ([.hits[].commit] | unique | length)]')" \
+    "two checks at once: $(cat "$home/left.log" "$home/right.log")"
+  pass "two checks at once record each commit once and never move seen back"
+}
+
+test_a_backlog_kept_by_hand_is_not_written() {
+  local home before
+  home=$(new_home manual by-hand)
+  forge_new
+  before=$(cat "$home/data/backlog.md")
+  ok "$home" add w1 --title T --then L --review 2027-01-31 --paths "$REPO" main --path .github/
+  assert_contains "$OUT" "add the row watch-w1, held parked until 2027-01-31" "add did not print its row"
+  land 2 1 .github/x
+  check "$home"
+  assert_contains "$OUT" "add the row watch-w1-hit-1" "the check did not print its row"
+  silent "$home" "the hit was told twice"
+  keeper_ok "$home" clear w1 --commit "$(sha 2)" --read --text x
+  assert_contains "$OUT" "close the row watch-w1-hit-1" "clear did not name the row to close"
+  assert_equals "$before" "$(cat "$home/data/backlog.md")" "a backlog kept by hand was written"
+  pass "a backlog kept by hand is left alone, and the rows are printed"
+}
+
+test_a_row_that_fails_is_told_and_made_later() {
+  local home
+  home=$(new_home row)
+  forge_new
+  put_paths "$home" w1
+  land 2 1 .github/x
+  mv "$home/.tasks.toml" "$home/kept.toml"
+  printf 'backend = "nonsense"\n' > "$home/.tasks.toml"
+  check "$home"
+  assert_contains "$OUT" "could not be written" "a row that failed was silent"
+  mv "$home/kept.toml" "$home/.tasks.toml"
+  check "$home"
+  assert_contains "$OUT" "hit 1, backlog row watch-w1-hit-1" "the row was not made in the next run"
+  pass "a row that could not be written is told, and made in the next run"
+}
+
+test_arm_registers_the_check_and_disarm_removes_it() {
+  local home
+  home=$(new_home arm)
+  forge_new
+  land 2 1 .github/x
+  put_paths "$home" w1
+  ok "$home" arm
+  assert_present "$home/state/watches.check-trust" "the check was not registered"
+  OUT=$(env -u FM_HOME PATH="$FAKEBIN:$PATH" "$home/state/watches.check.sh" 2>/dev/null)
+  assert_contains "$OUT" "watch w1 was met" "the registered check does not check"
+  ok "$home" arm
+  ok "$home" disarm
+  assert_absent "$home/state/watches.check.sh" "disarm left the check"
+  assert_absent "$home/state/watches.check-trust" "disarm left the registration"
+  pass "arm registers the check with the watcher, and disarm removes it"
+}
+
+test_a_forge_that_hangs_does_not_silence_the_check() {
+  local home start
+  home=$(new_home hang by-hand)
+  forge_new
+  put_paths "$home" w1
+  put_paths "$home" w2
+  : > "$GH_DIR/hangs"
+  start=$SECONDS
+  export FM_WATCHES_FORGE_SECONDS=2
+  check "$home"
+  unset FM_WATCHES_FORGE_SECONDS
+  rm -f "$GH_DIR/hangs"
+  [ $((SECONDS - start)) -lt 10 ] || fail "the check took $((SECONDS - start)) seconds"
+  assert_contains "$OUT" "watch w1" "the first watch was silent"
+  assert_contains "$OUT" "watch w2" "the watch without time left was silent"
+  pass "a forge that hangs is told well inside the time of a check"
+}
+
+test_skipped_homes_are_named_and_forge_calls_only_read() {
+  local home
+  home=$(new_home list)
+  forge_new
+  put_paths "$home" w0
+  silent "$home" "nothing changed, but the check spoke"
+  printf -- '- far - test (host: elsewhere; root: /srv/far; home: /srv/far; scope: test; projects: none; added 2026-01-01)\n' > "$home/data/secondmates.md"
+  put "$home" w1
+  ok "$home" list
+  assert_contains "$OUT" "not seen from here: far" "list hides the homes it cannot see"
+  ok "$home" --help
+  assert_contains "$OUT" "it blocks no merge yet" "the help does not say what is missing"
+  assert_no_grep BAD "$GH_DIR/all" "a forge call was not a plain GET"
+  assert_grep "api --method GET --hostname github.com repos/acme/widgets/" "$GH_DIR/all" "no forge call was recorded"
+  pass "list names the homes it cannot see, and every forge call was a GET"
+}
+
+# Run the named tests or, without an argument, all of them. The last test reads
+# every forge call that this run made.
+if [ "$#" -gt 0 ]; then
+  fm_test_run "$@"
+else
+  fm_test_run \
+    test_record_form_is_strict \
+    test_s10_repo_and_branch_have_a_strict_form \
+    test_record_file_must_be_private_whole_and_small \
+    test_s2_paths_are_compared_as_text \
+    test_match_results_are_told_apart \
+    test_s1_every_home_and_always_the_own_one_is_read \
+    test_a_broken_record_anywhere_is_named \
+    test_s8_writer_keeps_the_readers_limits \
+    test_add_writes_a_private_record_and_one_row \
+    test_edit_never_changes_a_trigger_in_place \
+    test_retire_closes_the_row_and_archives \
+    test_s5_only_the_keeping_session_judges \
+    test_record_text_runs_nothing_and_opens_nothing \
+    test_s3_file_names_are_printed_as_ascii_and_cut \
+    test_s6_clear_reads_the_pull_request_itself \
+    test_clear_by_commit_or_number_closes_no_head \
+    test_a_direct_push_hits_once_and_its_row_stays \
+    test_s7_only_the_commit_a_cleared_pr_made_passes \
+    test_s7_only_first_parents_are_walked \
+    test_a_long_backlog_is_finished_over_several_runs \
+    test_every_failure_of_the_check_prints_a_line \
+    test_a_commit_list_cut_short_is_a_hit \
+    test_open_pull_requests_are_compared_once_for_each_head \
+    test_a_head_trigger_hits_for_each_uncleared_head \
+    test_a_person_reports_a_hit \
+    test_two_writers_at_once_lose_nothing \
+    test_two_checks_at_once_record_a_commit_once \
+    test_a_backlog_kept_by_hand_is_not_written \
+    test_a_row_that_fails_is_told_and_made_later \
+    test_arm_registers_the_check_and_disarm_removes_it \
+    test_a_forge_that_hangs_does_not_silence_the_check \
+    test_skipped_homes_are_named_and_forge_calls_only_read
+fi
