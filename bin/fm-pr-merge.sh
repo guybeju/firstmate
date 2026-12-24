@@ -73,8 +73,8 @@
 # requires every other required check to have reported and every check to be
 # green unless separately waived by --allow-red. It matches the required
 # context name even for an app-bound requirement, and never waives an unreadable
-# required source or producer read. Both are
-# refused while the away-posture record exists, and neither
+# required source or producer read. Both follow
+# the ATTENDED-ONLY rule below, and neither
 # applies on GitLab, where a merge already requires the head pipeline to have
 # succeeded, or on Forgejo, where a merge already requires the head's combined
 # commit status to have succeeded. After gh returns success, GitHub's live
@@ -146,8 +146,8 @@
 # when GitLab reports head_pipeline as present and null: a failed, running,
 # canceled, or stale pipeline still refuses, every other condition still
 # holds, and a project that requires a pipeline to succeed still refuses
-# through detailed_merge_status. It is refused while the away-posture record
-# exists and on any forge other than GitLab. The verified head is then passed
+# through detailed_merge_status. It follows the ATTENDED-ONLY rule below and is
+# refused on any forge other than GitLab. The verified head is then passed
 # to glab as --sha, so a push that lands between that read and the merge fails
 # the merge instead of landing commits nothing verified. A recorded pr_head that disagrees with the live head is
 # reported rather than trusted, because a rebase moves the head and leaves the
@@ -196,14 +196,29 @@
 # The authority read and synchronous forge command share the away record's
 # cross-subsystem lock, which bin/fm-afk-contract.sh owns, closing the common
 # live-owner TOCTOU; failure to take it refuses before the forge call. Async and
-# queued paths are refused while away. Two confused-agent-grade limitations are
+# queued paths are refused while away. Three confused-agent-grade limitations are
 # accepted rather than hidden: queue or base changes after GitHub's preflight can
-# still enqueue, and killing this shell can orphan a forge child after stale-lock
-# recovery. docs/architecture.md owns those away-merge limits, while
+# still enqueue, killing this shell can orphan a forge child after stale-lock
+# recovery, and the top home's record, which the ATTENDED-ONLY rule below reads,
+# is not locked, so a captain who goes away there in the seconds between that
+# read and the forge command is not seen.
+# docs/architecture.md owns those away-merge limits, while
 # docs/captain-hold-lifecycle.md owns the separate merge-to-cleanup residual.
 # A failed forge command releases the lock after it returns. A successful one
 # retains the lock until the accepted merge authority is persisted against the
 # still-matching task metadata.
+#
+# ATTENDED-ONLY. Five ways to merge are for a captain who is present:
+# --allow-red, --allow-missing, --allow-no-pipeline, GitHub --auto, and GitLab
+# auto-merge, asked for by flag or already set on the merge request. They are
+# refused while the away-posture record exists in this home or in the top home
+# above it, and when that cannot be known: a record is damaged, a link, or
+# otherwise unreadable, the parent binding is missing or broken, or a parent home
+# is on another machine.
+# fm_afk_contract_captain_present (bin/fm-afk-contract.sh) owns that answer. It is
+# asked before the forge is, and again at the last read before the merge
+# command. A merge that uses none of the five never asks it: that one depends on
+# this home's own record alone, as the paragraph above describes.
 #
 # Extra args must not include --repo or -R in any form, including a bundled
 # short-option cluster such as -yR, because the repository comes only from the
@@ -1601,33 +1616,43 @@ hold_away_record_for_merge() {
   return 1
 }
 
+# Refuse one attended-only way (the header's ATTENDED-ONLY) unless the captain is
+# known to be present.
+require_captain_present_for() {  # <way> <what holds while the captain is away>
+  fm_afk_contract_captain_present "$FM_HOME" "$STATE" && return 0
+  if [ "$FM_AFK_CONTRACT_PRESENCE" = away ]; then
+    echo "error: $1 is attended-only; while $FM_AFK_CONTRACT_PRESENCE_REASON $2" >&2
+  else
+    echo "error: $1 is attended-only; whether the captain is away cannot be known because $FM_AFK_CONTRACT_PRESENCE_REASON; nothing was merged" >&2
+  fi
+  return 1
+}
+
 require_current_away_authority() {
   FM_PR_AWAY_POSTURE=false
   if fm_afk_contract_away_present "$STATE"; then
     FM_PR_AWAY_POSTURE=true
-    if [ "$PROVIDER" = github ] && [ "$FM_PR_GITHUB_AUTO_REQUESTED" = true ]; then
-      echo "error: --auto is attended-only; while the away-posture record exists only a synchronous merge may run under its authority lock" >&2
-      return 2
-    fi
-    if [ "$PROVIDER" = gitlab ] \
-      && { [ "$FM_PR_GITLAB_ASYNC_REQUESTED" = true ] || [ "$FM_PR_GITLAB_ASYNC_CONFIGURED" = true ]; }; then
-      echo "error: GitLab auto-merge is attended-only; while the away-posture record exists only an immediate merge may run under its authority lock" >&2
-      return 2
-    fi
+  fi
+  if [ "$PROVIDER" = github ] && [ "$FM_PR_GITHUB_AUTO_REQUESTED" = true ]; then
+    require_captain_present_for --auto \
+      "only a synchronous merge may run under its authority lock" || return 2
+  fi
+  if [ "$PROVIDER" = gitlab ] \
+    && { [ "$FM_PR_GITLAB_ASYNC_REQUESTED" = true ] || [ "$FM_PR_GITLAB_ASYNC_CONFIGURED" = true ]; }; then
+    require_captain_present_for "GitLab auto-merge" \
+      "only an immediate merge may run under its authority lock" || return 2
   fi
   fm_lease_forbid_branch "PR merge (fm-pr-merge)" --away-relocated
   resolve_merge_authority || return 1
-  if [ "$FM_PR_AWAY_POSTURE" = true ] && [ "${#ALLOW_RED[@]}" -gt 0 ]; then
-    echo "error: --allow-red is attended-only; while the away-posture record exists the green check is absolute" >&2
-    return 2
+  if [ "${#ALLOW_RED[@]}" -gt 0 ]; then
+    require_captain_present_for --allow-red "the green check is absolute" || return 2
   fi
-  if [ "$FM_PR_AWAY_POSTURE" = true ] && [ "${#ALLOW_MISSING[@]}" -gt 0 ]; then
-    echo "error: --allow-missing is attended-only; while the away-posture record exists every required check must report" >&2
-    return 2
+  if [ "${#ALLOW_MISSING[@]}" -gt 0 ]; then
+    require_captain_present_for --allow-missing "every required check must report" || return 2
   fi
-  if [ "$FM_PR_AWAY_POSTURE" = true ] && [ "$ALLOW_NO_PIPELINE" = true ]; then
-    echo "error: --allow-no-pipeline is attended-only; while the away-posture record exists a GitLab merge requires a successful head pipeline" >&2
-    return 2
+  if [ "$ALLOW_NO_PIPELINE" = true ]; then
+    require_captain_present_for --allow-no-pipeline \
+      "a GitLab merge requires a successful head pipeline" || return 2
   fi
 }
 

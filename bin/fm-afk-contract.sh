@@ -24,6 +24,18 @@
 # quiet record, a refresh included, rewrites it as away, and a quiet entry never
 # turns a standing away record quiet (the captain's return comes first).
 #
+# IS THE CAPTAIN PRESENT. The record is written only in the home where the
+# captain goes away, normally the top home of the machine, so a home below it
+# cannot tell from its own record. fm_afk_contract_captain_present is the one
+# answer for an action that needs a captain who is present: it reads this home's
+# record and then the one in the top home's state folder, found with
+# fm_firstmate_root_home (bin/fm-wake-lib.sh). It is true only when both say
+# present; otherwise the captain is away, or it cannot be known: a state folder
+# cannot be read, a record is damaged, a link, or not a regular file, the parent
+# binding is missing or leads nowhere, or a parent home is on another machine. It
+# takes no lock and writes nothing in the other home. Everything else here, the
+# away merge authority included, is about one home's own record.
+#
 # ENTRY IS THE GO. `/afk` itself is the captain's go: `enter` writes the record
 # in the same turn, before any other work, and never waits for a further human
 # response, because the captain who typed /afk may not look at the screen again.
@@ -144,7 +156,8 @@
 # Sourceable: with the BASH_SOURCE guard, other scripts get the path, presence,
 # posture, spend-cap, and lock helpers (fm_afk_contract_path,
 # fm_afk_contract_present, fm_afk_contract_mode, fm_afk_contract_away_present,
-# fm_afk_contract_archive_dir, fm_afk_contract_live_ordinary_workers,
+# fm_afk_contract_captain_present, fm_afk_contract_archive_dir,
+# fm_afk_contract_live_ordinary_workers,
 # fm_afk_contract_lock_hold, fm_afk_contract_lock_release) without running main.
 set -u
 
@@ -235,13 +248,84 @@ fm_afk_contract_lock_path() {  # [state-dir]
   printf '%s/.afk-contract.lock' "${1:-$FM_AFK_CONTRACT_STATE}"
 }
 
-# Lazily reach the lock primitive. bin/fm-wake-lib.sh is a canonical lint root
-# in its own right, so keep this an analysis boundary for the same reason
-# bin/fm-lease-lib.sh's fm_lease_lock_helpers does.
+# Lazily reach the lock primitive and the walk to the top home.
+# bin/fm-wake-lib.sh is a canonical lint root in its own right, so keep this an
+# analysis boundary for the same reason bin/fm-lease-lib.sh's
+# fm_lease_lock_helpers does.
 fm_afk_contract_lock_helpers() {
   command -v fm_lock_acquire_wait_bounded >/dev/null 2>&1 && return 0
   # shellcheck source=/dev/null
   . "$FM_AFK_CONTRACT_DIR/fm-wake-lib.sh"
+}
+
+# Print present, away, or unknown for the record in one state folder. A folder
+# that is missing or may not be searched, and a record that is a link, is not a
+# regular file, or does not validate, are unknown, never present. The path itself
+# is checked first, because fm_afk_contract_mode reads a dangling link as no record.
+fm_afk_contract_record_presence() {  # <state-dir>
+  local state=$1 record
+  record=$(fm_afk_contract_path "$state")
+  if [ ! -d "$state" ] || [ ! -x "$state" ]; then
+    printf 'unknown\n'
+  elif [ -L "$record" ]; then
+    printf 'unknown\n'
+  elif [ ! -e "$record" ]; then
+    printf 'present\n'
+  elif ! fm_afk_contract_validate "$record" >/dev/null 2>&1; then
+    printf 'unknown\n'
+  elif [ "$(fm_afk_contract_record_mode "$record")" = quiet ]; then
+    printf 'present\n'
+  else
+    printf 'away\n'
+  fi
+}
+
+# Set FM_AFK_CONTRACT_TOP_HOME to the top home above <home>, <home> itself when it
+# has no parent. Returns 1 with FM_AFK_CONTRACT_PRESENCE_REASON when the top home
+# is not on this machine or cannot be found.
+# shellcheck disable=SC2034 # The reason is a public result of its caller below.
+fm_afk_contract_find_top_home() {  # <home>
+  local home=$1 root
+  FM_AFK_CONTRACT_TOP_HOME=
+  if ! root=$(fm_afk_contract_lock_helpers && fm_firstmate_root_home "$home"); then
+    FM_AFK_CONTRACT_PRESENCE_REASON="the parent binding of $home does not lead to a top home"
+  elif [ -e "$root/.fm-secondmate-parent" ] || [ -L "$root/.fm-secondmate-parent" ]; then
+    # The walk stops below a parent on another machine, so a binding that is
+    # still there where it ended is a remote one.
+    FM_AFK_CONTRACT_PRESENCE_REASON="the parent home of $root is on another machine"
+  elif [ -e "$root/.fm-secondmate-home" ] || [ -L "$root/.fm-secondmate-home" ]; then
+    FM_AFK_CONTRACT_PRESENCE_REASON="the secondmate home $root has no parent binding"
+  else
+    FM_AFK_CONTRACT_TOP_HOME=$root
+    return 0
+  fi
+  return 1
+}
+
+# True only when the captain is known to be present for <home> (the header's IS
+# THE CAPTAIN PRESENT). Sets FM_AFK_CONTRACT_PRESENCE to present, away, or
+# unknown, and for the last two FM_AFK_CONTRACT_PRESENCE_REASON to a phrase that
+# names the record that is away or what could not be read.
+# shellcheck disable=SC2034 # Public results consumed by sourcing callers.
+fm_afk_contract_captain_present() {  # <home> <state-dir>
+  local home=$1 state=$2 whose='the away-posture record'
+  FM_AFK_CONTRACT_PRESENCE_REASON=
+  FM_AFK_CONTRACT_PRESENCE=$(fm_afk_contract_record_presence "$state")
+  if [ "$FM_AFK_CONTRACT_PRESENCE" = present ]; then
+    if ! fm_afk_contract_find_top_home "$home"; then
+      FM_AFK_CONTRACT_PRESENCE=unknown
+      return 1
+    fi
+    [ ! "$FM_AFK_CONTRACT_TOP_HOME" -ef "$home" ] || return 0
+    whose="the away-posture record of the top home $FM_AFK_CONTRACT_TOP_HOME"
+    FM_AFK_CONTRACT_PRESENCE=$(fm_afk_contract_record_presence "$FM_AFK_CONTRACT_TOP_HOME/state")
+  fi
+  case "$FM_AFK_CONTRACT_PRESENCE" in
+    present) return 0 ;;
+    away) FM_AFK_CONTRACT_PRESENCE_REASON="$whose exists" ;;
+    *) FM_AFK_CONTRACT_PRESENCE_REASON="$whose cannot be read" ;;
+  esac
+  return 1
 }
 
 # fm_afk_contract_lock_hold [state-dir]: take the cross-subsystem lock described
