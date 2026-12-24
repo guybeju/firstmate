@@ -23,12 +23,14 @@
 #     head    pr (a pull request URL)
 #     person  only text: a condition that a person has to report
 #   hits      {n, k, at, row, and optionally pr, head, commit, text, files[],
-#             more, closed {verdict, by, at, text}}; open while it has no closed
+#             more, closed {verdict, by, at, text}}; open while it has no closed.
+#             row is null or watch-<id>-hit-<number>, the watch's own id
 #   clears    {pr, head, k[], verdict, by, at, text}: this pull request was read
 #             at exactly this head, for these triggers
 # Text is one line of at most 200 characters without control, format or line
-# separator characters. Commits are 40 lowercase hex digits. Anything else, an
-# unknown field included, makes the record not valid.
+# separator characters. A pr holds one URL and no whitespace. Commits are 40
+# lowercase hex digits. Anything else, an unknown field included, makes the record
+# not valid.
 #
 # A watched path is plain text, never a pattern: an exact path; a folder, ending
 # in "/", which also matches an entry with the folder's own name (a submodule or
@@ -101,6 +103,9 @@ _FM_WATCHES_VALID_JQ="$FM_WATCHES_JQ"'
   def repo: type == "string" and test("\\A[a-z0-9.-]+/[A-Za-z0-9-]+/[A-Za-z0-9._-]+\\z");
   def branch: line and test("\\A[A-Za-z0-9_][A-Za-z0-9._/-]*\\z")
     and (test("\\.\\.|//|/\\.|/\\z") | not);
+  def url: line and (test("[\\s\\p{Z}]") | not);
+  def own_row: "watch-\($id)-hit-" as $start | type == "string" and startswith($start)
+    and (.[($start | length):] | test("\\A[1-9][0-9]{0,6}\\z"));
   def watched: line and (split("/") as $parts
     | ($parts[-1] == "") as $folder
     | (if $folder then $parts[:-1] else $parts end) as $names
@@ -112,7 +117,7 @@ _FM_WATCHES_VALID_JQ="$FM_WATCHES_JQ"'
       only(["k", "kind", "text", "repo", "branch", "paths", "seen"])
       and (.repo | repo) and (.branch | branch) and (.seen | sha)
       and (.paths | type == "array" and length > 0 and all(.[]; watched))
-    elif .kind == "head" then only(["k", "kind", "text", "pr"]) and (.pr | line)
+    elif .kind == "head" then only(["k", "kind", "text", "pr"]) and (.pr | url)
     elif .kind == "person" then only(["k", "kind", "text"]) and (.text | line)
     else false end;
   def judged: (.verdict == "read" or .verdict == "not-applicable")
@@ -120,14 +125,14 @@ _FM_WATCHES_VALID_JQ="$FM_WATCHES_JQ"'
   def hit:
     only(["n", "k", "at", "row", "pr", "head", "commit", "text", "files", "more", "closed"])
     and (.k | count) and (.at | line)
-    and (.row == null or (.row | line)) and (.pr == null or (.pr | line))
+    and (.row == null or (.row | own_row)) and (.pr == null or (.pr | url))
     and (.head == null or (.head | sha)) and (.commit == null or (.commit | sha))
     and (.text == null or (.text | line)) and (.more == null or (.more | type) == "number")
     and (.files == null or (.files | type == "array" and all(.[]; type == "string" and length <= 200)))
     and (.closed == null
       or (.closed | only(["verdict", "by", "at", "text"]) and judged));
   def clear: only(["pr", "head", "k", "verdict", "by", "at", "text"])
-    and (.pr | line) and (.head | sha) and (.k | type == "array" and length > 0 and all(.[]; count))
+    and (.pr | url) and (.head | sha) and (.k | type == "array" and length > 0 and all(.[]; count))
     and judged;
   def reason: if type == "object" and (.v | type) == "number" and .v > 1 then "written by a newer version"
   elif only(["v", "id", "title", "then", "topic", "next_k", "next_n", "triggers", "hits", "clears"])
@@ -281,12 +286,19 @@ fm_watches_skipped() {
 }
 
 # 0 when the other homes of this machine read this home's records: it is the top
-# home, or the registry chain below the top home lists it.
+# home, or the registry chain below the top home lists it. A secondmate home
+# without its parent file is no top home, whether it is this one or one above it;
+# one whose parent is on another machine is the top home of this machine.
 fm_watches_home_listed() {
   local root state
   FM_WATCHES_ERROR="the homes of this machine cannot be listed"
   root=$(fm_firstmate_root_home "$FM_HOME") || return 1
+  if [ -e "$root/.fm-secondmate-home" ] || [ -L "$root/.fm-secondmate-home" ]; then
+    FM_WATCHES_ERROR="the secondmate home $(fm_watches_quote "$root" 4096) lost its parent file, so no home above it would read these watches"
+    [ -e "$root/.fm-secondmate-parent" ] || return 1
+  fi
   [ ! "$root" -ef "$FM_HOME" ] || return 0
+  FM_WATCHES_ERROR="the homes of this machine cannot be listed"
   fm_local_firstmate_state_dirs "$root/state" || {
     FM_WATCHES_ERROR="$FM_WATCHES_ERROR: $FM_LOCAL_FIRSTMATE_ERROR"
     return 1

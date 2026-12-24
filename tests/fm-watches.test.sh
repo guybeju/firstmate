@@ -316,6 +316,39 @@ test_record_file_must_be_private_whole_and_small() {
   reason "not a private file" "a record others can read was accepted"
   put "$home" w1
   ln "$file" "$home/data/second-name"
+test_r1_a_hit_names_only_a_row_of_its_own_watch() {
+  local home row
+  home=$(new_home r1)
+  hit_row() { put "$home" w1 '.next_n = 3 | .hits = [{n: 2, k: 3, at: "x", text: "x", row: "'"$1"'"}]'; }
+  hit_row watch-w1-hit-2
+  ok "$home" list w1
+  FM_HOME="$home" "$ROOT/bin/fm-tasks-axi.sh" add important-task "Not a watch" >/dev/null || fail "no unrelated row"
+  for row in important-task watch-w1 watch-w2-hit-2 watch-w1-hit- watch-w1-hit-0 watch-w1-hit-2x \
+    'watch-w1-hit-2 important-task' xwatch-w1-hit-2; do
+    hit_row "$row"
+    RUN=keeper refused "unknown field value" "$home" clear w1 --hit 2 --read --text x
+  done
+  assert_contains "$(row "$home" important-task)" "state: queued" "an unrelated row was closed"
+  pass "R1: a hit's row is a row of its own watch"
+}
+
+test_r2_a_pull_request_field_holds_one_url() {
+  local home two field
+  home=$(new_home r2 by-hand)
+  forge_new
+  two='https://github.com/acme/other/pull/1 https://github.com/acme/other/pull/2'
+  for field in '.triggers[1].pr = $two' '.hits = [{n: 1, k: 3, at: "x", pr: $two}] | .next_n = 2' \
+    '.clears = [{pr: $two, head: "'"$(sha 9)"'", k: [1], verdict: "read", by: "main", at: "x", text: "x"}]'; do
+    rm -f "$home/state/.watches-told"
+    put "$home" w1 "\"$two\" as \$two | $field"
+    check "$home"
+    assert_contains "$OUT" "unknown field value" "two URLs passed as one in $field"
+    assert_equals "" "$(cat "$GH_DIR/log")" "a forge call was made for $field"
+  done
+  refused "unknown field value" "$home" add w2 --title T --then L --review 2027-01-31 --head-of "$two"
+  pass "R2: a pull request field holds exactly one URL"
+}
+
   reason "not a private file" "a record with a second name was accepted"
   rm -f "$home/data/second-name"
   mv "$file" "$home/data/elsewhere"
@@ -438,6 +471,27 @@ test_a_broken_record_anywhere_is_named() {
   rm -f "$mate/data/watches/fine.json"
   put "$mate" Bad_Name
   read_all "$main"
+test_r3_a_home_that_lost_its_parent_may_not_add_or_arm() {
+  local main lost child away
+  local -a add=(--title T --then L --review 2027-01-31 --person P)
+  main=$(new_home r3-main by-hand)
+  lost=$(new_home r3-lost by-hand)
+  child=$(new_home r3-child by-hand)
+  away=$(new_home r3-away by-hand)
+  listed "$lost" "$main" lost
+  listed "$child" "$lost" child
+  ok "$child" add before "${add[@]}"
+  rm -f "$lost/.fm-secondmate-parent"
+  refused "lost its parent" "$lost" add w1 "${add[@]}"
+  refused "lost its parent" "$lost" arm
+  assert_absent "$lost/state/watches.check.sh" "a home without its parent was armed"
+  refused "lost its parent" "$child" add w1 "${add[@]}"
+  printf 'schema=fm-secondmate-parent.v1\nroute=remote\n' > "$away/.fm-secondmate-parent"
+  printf 'away\n' > "$away/.fm-secondmate-home"
+  ok "$away" add w1 "${add[@]}"
+  pass "R3: a home whose way to the top home is broken may not add or arm; a remote parent is fine"
+}
+
   assert_contains "$OUT" "Bad_Name" "a record with an unusable name was passed over"
   rm -f "$mate/data/watches/Bad_Name.json"
   rmdir "$mate/data/watches"
@@ -1029,3 +1083,6 @@ else
     test_a_forge_that_hangs_does_not_silence_the_check \
     test_skipped_homes_are_named_and_forge_calls_only_read
 fi
+    test_r1_a_hit_names_only_a_row_of_its_own_watch \
+    test_r2_a_pull_request_field_holds_one_url \
+    test_r3_a_home_that_lost_its_parent_may_not_add_or_arm \
