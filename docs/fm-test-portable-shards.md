@@ -54,8 +54,8 @@ Refresh `portable_parallel_weight_hints` with the slowest completed `duration_ms
 The slowest serial member is `tests/fm-remote-secondmate-lifecycle-e2e.test.sh`, whose 1080396 ms hint alone fills most of a shard's modeled budget.
 Known limit: run [49606107065](https://github.com/guybeju/firstmate/actions/runs/49606107065) recorded a passing 1545573 ms sample of that suite, against 938937 to 1002557 ms in the other four runs of the parallel refresh.
 That sample is over the packing budget on its own, so no lane assignment fits it and the hint stays at 1080396 ms; a runner that slow brings its shard close to the 30-minute cap.
-With `tests/fm-test-run.test.sh` added, the serial hints sum to about 277 minutes, so fourteen serial shards are the fewest that keep every modeled shard under the 20-minute packing target; read the current packing from `--check-coverage`.
-As of 2026-12-21 the serial shards have modeled room for about three more unmeasured suites at the default weight; after that the guard refuses and a fifteenth shard is due.
+With `tests/fm-test-run.test.sh` added, the serial hints sum to about 278 minutes, which fourteen serial shards could hold under the 20-minute packing target with only about 8 seconds left in each, so there are fifteen; read the current packing from `--check-coverage`.
+As of 2026-12-24 the fifteen serial shards have about 87 seconds of modeled room each, almost 22 minutes in all, which is about 29 more unmeasured suites at the default weight; after that the guard refuses and a sixteenth shard is due.
 This is a packing estimate from per-file maxima, not a successful whole-shard timing or a guarantee of future headroom.
 
 ## Portable serial remainder
@@ -132,7 +132,7 @@ No fast mode, path skips, or paid runner provisioning is part of this layout.
 
 The longer-term performance objective remains a complete green run under fifteen minutes including start delay, but the three watch-triage members still sum to about 42 minutes of hosted test time.
 The immediate packing target is the runner's modeled script budget, not a claim that more shards alone can make an indivisible script faster.
-The layout uses nineteen long-lived Linux jobs (fourteen serial, two parallel, Herdr, two lint), plus short checks and macOS; insufficient shared account capacity can erase the packing gain.
+The layout uses twenty long-lived Linux jobs (fifteen serial, two parallel, Herdr, two lint), plus short checks and macOS; insufficient shared account capacity can erase the packing gain.
 Compare complete before/after runs, preserve cancelled and partial-run evidence, and measure a representative normal-run sample before claiming a P95 improvement.
 The workflow retains per-PR supersession and keeps only the newest of close main pushes' runs, without changing the compliance workflow's event semantics.
 
