@@ -721,8 +721,8 @@ landed_by() {  # <repo> <branch> <sha>
 
 HIT_JQ='
   def add_hit($hit): .next_n as $n | .next_n += 1 | .hits += [{n: $n, k: $k, at: $at, row: null} + $hit];
-  def same_open: open_hit and .k == $k and (.pr | same($pr));
-  def evidence: {files: ($files | .[:5] | map(.[:200])), more: ([($files | length) - 5, 0] | max)};'
+  def same_open: open_hit and .k == $k and (.pr | same($pr));'
+NO_FILES='{"files":[],"more":0}'
 
 out_of_time() { [ "$(date +%s)" -ge "$FM_WATCHES_DEADLINE" ]; }
 
@@ -737,7 +737,7 @@ walk_commit() {  # <id> <k> <repo> <branch> <commit> <seen>
   compare_record "$branch" "" "" "$WORK/files" \
     || { unread "$id" "$k" compare "commit $commit: $FM_WATCHES_ERROR"; return 1; }
   files=$(watched_files "$k")
-  [ "$rc" -eq 2 ] || [ "$files" != '[]' ] || hit=false
+  [ "$rc" -eq 2 ] || [ "$files" != "$NO_FILES" ] || hit=false
   if [ "$hit" = true ] && ! landed_by "$repo" "$branch" "$commit"; then
     unread "$id" "$k" landed "the pull request of commit $commit in $repo could not be read"
     return 1
@@ -752,7 +752,7 @@ walk_commit() {  # <id> <k> <repo> <branch> <commit> <seen>
     else (.triggers[] | select(.k == $k) | .seen) = $commit
       | if ($hit | not) or ($pr != "" and cleared($pr; $head; $k)) then .
         else ({commit: $commit} + (if $note == "" then {} else {text: $note[:200]} end)
-            + (if $pr == "" then {} else {pr: $pr, head: $head} end) + evidence) as $new
+            + (if $pr == "" then {} else {pr: $pr, head: $head} end) + $files) as $new
           | if $pr != "" and any(.hits[]; same_open) then (.hits[] | select(same_open)) += $new
             else add_hit($new) end end
     end' --argjson k "$k" --arg seen "$seen" --arg commit "$commit" --argjson hit "$hit" --arg pr "$LANDED_PR" \
@@ -761,8 +761,11 @@ walk_commit() {  # <id> <k> <repo> <branch> <commit> <seen>
   [ "$(query 'any(.triggers[]; .k == $k and .seen == $commit)' --argjson k "$k" --arg commit "$commit")" = true ]
 }
 
-watched_files() {  # <k>: the changed files that trigger k watches
-  jq -c --argjson k "$1" '[.[] | select(.k == $k) | .files[]]' <<< "$FM_WATCHES_MATCHES"
+# What a hit keeps of the changed files that trigger k watches: five names and how
+# many more. The whole list can be longer than one argument of a command may be.
+watched_files() {  # <k>
+  jq -c --argjson k "$1" '[.[] | select(.k == $k) | .files[]]
+    | {files: (.[:5] | map(.[:200])), more: ([length - 5, 0] | max)}' <<< "$FM_WATCHES_MATCHES"
 }
 
 walk() {  # <id> <k> <repo> <branch> <seen>
@@ -792,11 +795,11 @@ walk() {  # <id> <k> <repo> <branch> <seen>
 
 # Record that the pull request, at this head, needs a read. An open hit of the
 # same pull request follows its head and is not told again.
-pr_hit() {  # <id> <k> <pr-url> <head> <files-json>
+pr_hit() {  # <id> <k> <pr-url> <head> <watched-files>
   change "$1" "$HIT_JQ"'
     if cleared($pr; $head; $k) or (any(.triggers[]; .k == $k) | not) then .
-    elif any(.hits[]; same_open) then (.hits[] | select(same_open)) += {head: $head} + evidence
-    else add_hit({pr: $pr, head: $head} + evidence) end' \
+    elif any(.hits[]; same_open) then (.hits[] | select(same_open)) += {head: $head} + $files
+    else add_hit({pr: $pr, head: $head} + $files) end' \
     --argjson k "$2" --arg pr "$3" --arg head "$4" --argjson files "$5" --arg at "$(now_utc)" \
     || { say "watch $1: $FM_WATCHES_ERROR"; return 1; }
 }
@@ -818,7 +821,7 @@ open_prs() {  # <id> <k> <repo> <branch>
       && compare_record "$branch" "$url" "$head" "$WORK/files"; } \
       || { unread "$id" "$k" pull "$FM_WATCHES_ERROR"; continue; }
     files=$(watched_files "$k")
-    [ "$files" = '[]' ] || pr_hit "$id" "$k" "$url" "$head" "$files" || continue
+    [ "$files" = "$NO_FILES" ] || pr_hit "$id" "$k" "$url" "$head" "$files" || continue
     printf '%s %s %s %s\n' "$id" "$k" "$url" "$head" >> "$COMPARED"
   done <<< "$rows"
 }
@@ -826,7 +829,7 @@ open_prs() {  # <id> <k> <repo> <branch>
 head_of() {  # <id> <k> <pr-url>
   local repo=${3#https://} number=${3##*/}
   fm_watches_pr_read "${repo%/pull/*}" "$number" || { unread "$1" "$2" pull "$FM_WATCHES_ERROR"; return 0; }
-  [ "$FM_WATCHES_PR_STATE" = closed ] || pr_hit "$1" "$2" "$3" "$FM_WATCHES_PR_HEAD" '[]'
+  [ "$FM_WATCHES_PR_STATE" = closed ] || pr_hit "$1" "$2" "$3" "$FM_WATCHES_PR_HEAD" "$NO_FILES"
 }
 
 check_watch() {  # <id>

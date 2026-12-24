@@ -880,6 +880,26 @@ test_a_commit_list_cut_short_is_a_hit() {
   pass "a commit whose file list is cut short is a hit, cleared or not, and shows what is known"
 }
 
+test_a_very_large_change_is_recorded() {
+  local home many
+  home=$(new_home large by-hand)
+  many="$home/many.json"
+  jq -n '[range(2000) | {filename: (".github/" + ("x" * 60) + "/\(. + 10000)"), additions: 1, deletions: 0}]' > "$many"
+  [ "$(jq -c 'map(.filename)' "$many" | wc -c)" -gt 131072 ] || fail "the list is too short for this test"
+  forge_new
+  land 2 1 README.md
+  land 3 2 README.md
+  pull 7 open 9 0 README.md
+  model '(.commits[1,2], .pulls[0]).files = $many[0] | .commits[2].cut = true' --slurpfile many "$many"
+  put_paths "$home" w1
+  check "$home"
+  assert_equals "[\"$(sha 3)\",3]" "$(get "$home" w1 '[.triggers[0].seen, (.hits | length)]')" "a large change was not recorded: $OUT"
+  assert_equals '[[5,1995],[5,1994],[5,1995]]' "$(get "$home" w1 '[.hits[] | [(.files | length), .more]]')" "the hits hold other lists"
+  assert_equals "[\"$(sha 2)\",\"$(sha 3)\",\"https://$REPO/pull/7\"]" "$(get "$home" w1 '[.hits[] | .commit // .pr]')" "the hits name something else"
+  silent "$home" "a large change was told twice"
+  pass "a list of watched files too large for one argument still gives its hit"
+}
+
 test_open_pull_requests_are_compared_once_for_each_head() {
   local home
   home=$(new_home open by-hand)
@@ -1217,6 +1237,7 @@ else
     test_a_long_backlog_is_finished_over_several_runs \
     test_every_failure_of_the_check_prints_a_line \
     test_a_commit_list_cut_short_is_a_hit \
+    test_a_very_large_change_is_recorded \
     test_open_pull_requests_are_compared_once_for_each_head \
     test_a_head_trigger_hits_for_each_uncleared_head \
     test_a_person_reports_a_hit \
