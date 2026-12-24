@@ -93,8 +93,10 @@ The `answer` subcommand records the captain's exact words and resolves the call 
 | `answer --release` | Frees a captain-gated work item to proceed without completing it. |
 
 It requires a non-empty captain decision file of at most 8192 bytes.
-`answer --release` is attended-only: while the away-posture record exists it is refused before anything is written, and the keyed-answer intake refuses a `release` line the same way, because only the captain in an attended session releases a captain hold.
-A quiet record is a present captain and does not refuse.
+`answer --release` is attended-only: it is refused before anything is written while the captain is away in this home or in the top home above it on this machine, and when that cannot be known, and the keyed-answer intake refuses a `release` line the same way.
+The header of `bin/fm-captain-hold.sh` ("ATTENDED-ONLY RELEASE") owns what is read, what refuses, and the seconds in which a leaving captain is not seen.
+Quiet mode is a present captain and does not refuse.
+On a machine whose parent home is on another machine a release is not held back while the captain is away there, because that home's away record cannot be read from here.
 It then works in this order:
 
 1. It durably writes a resolution block carrying the decision digest and a `Resolution mode:`.
@@ -377,7 +379,8 @@ The observer invokes settlement for both fresh and retained terminal observation
 It records evidence before applying the declared task transition, under the task's control lock.
 A retry uses that evidence to finish an interrupted transition without writing a second resolution.
 The existing parent channel receives the resolution before the declaration is retired.
-A `release` declaration follows the attended-only rule of [Answering a call](#answering-a-call-answer): while the home is away or the away-posture record is locked the hold stays unchanged, and a later poll applies the declaration after the captain returns.
+A `release` declaration follows the attended-only rule of [Answering a call](#answering-a-call-answer): while the captain is away or the away-posture record is locked the hold stays unchanged without a line, and a later poll applies the declaration after the captain returns.
+When it cannot be known whether the captain is away, for example because the parent binding is broken, the hold stays unchanged too, and the observer prints a diagnostic line naming the task and the reason, at most once in 24 hours, until the repair lets a later poll apply the declaration.
 When another command holds the task, for example a captain answer in progress, settlement leaves the declaration unchanged and a later poll applies it.
 Linking a follow-up PR to the held task keeps its declaration valid.
 A declaration that can no longer settle is removed, and the observer prints one diagnostic line when the question changed or the PR ended in the other terminal state.
@@ -613,6 +616,7 @@ The suite does not test the accepted merge-to-cleanup re-hold window or asynchro
   This includes the `release` mode, mode-matched replay idempotence, and the refusal of drifted, mode-mismatched, absent, unheld, and already-closed keys.
 - The chat channel reaches the same intake.
 - `test_release_is_attended_only` exercises the attended-only release: the away posture record and the away daemon flag each refuse `answer --release` and a `release` intake line without writing, while no record and a quiet record release, and a closing answer is not gated.
+- `tests/fm-captain-hold-top-home.test.sh` exercises the same rule across homes: a top home that is away or cannot be read, broken parent bindings, a parent on another machine, links in place of the record or flag, and a release declaration that waits, reports, and applies.
 - Hold-set stamping precedes visible hold state, preserves an active lifecycle's timestamp, and resets after release.
 - Interrupted answer closure retains the stamp until close and restores resolution-first ordering on retry.
 - Deferral through `--until` leaves `captain_actionable` false until due.
@@ -724,7 +728,7 @@ Projection and decision-text rendering regressions live in three suites:
 The exact commands and their summarized outputs are recorded in the shipping PR's evidence.
 To refresh this record, run:
 
-- The suites above: `tests/fm-captain-hold-lifecycle.test.sh`, `tests/fm-captain-hold-defer.test.sh`, `tests/fm-classify-decision-key.test.sh`, `tests/fm-fleet-snapshot-view.test.sh`, and `tests/fm-bearings-snapshot.test.sh`.
+- The suites above: `tests/fm-captain-hold-lifecycle.test.sh`, `tests/fm-captain-hold-top-home.test.sh`, `tests/fm-captain-hold-defer.test.sh`, `tests/fm-classify-decision-key.test.sh`, `tests/fm-fleet-snapshot-view.test.sh`, and `tests/fm-bearings-snapshot.test.sh`.
 - `tests/fm-send-resolve-key.test.sh`, `tests/fm-bearings-board.test.sh`, `tests/fm-bearings-board-render.test.sh`, and `tests/fm-procevent.test.sh`.
 - `bin/fm-lint.sh`.
 

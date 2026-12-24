@@ -90,12 +90,8 @@
 # tasks-axi --archive-body). It closes a question with `tasks-axi done` - or,
 # with `--release`, lifts the hold with `tasks-axi unhold` so a captain-gated
 # WORK item resumes without closing - and restores resolution-first body
-# ordering. `--release` is attended-only: while the away-posture record exists
-# (state/.afk-contract, or the daemon flag state/.afk, read as away; a quiet
-# record is a present captain) it is refused before anything is written, so an
-# unattended supervisor cannot free held work with its own words and then steer
-# it; the captain releases the hold in an attended session. A closing answer
-# without `--release` is not gated by posture. An exact retry also completes
+# ordering. `--release` is attended-only (ATTENDED-ONLY RELEASE below); a closing
+# answer without it is not gated by posture. An exact retry also completes
 # unfinished ordering normalization and
 # is idempotent only when its requested close mode
 # matches the newest record; a changed decision or a mode mismatch is rejected.
@@ -107,6 +103,26 @@
 # still answerable: the surviving hold annotations, not tasks-axi's live
 # `held:` bit, prove the captain owned it.
 #
+# ATTENDED-ONLY RELEASE. A captain hold is released only by the captain in an
+# attended session, so an unattended supervisor cannot free held work with its own
+# words and then steer it. The rule is one for `answer --release`, a `release` line
+# at the intake below, and a `release` PR policy. It reads the away-posture record
+# (state/.afk-contract) and the daemon flag (state/.afk) of this home and of the top
+# home above it on this machine, before anything is written and again under this
+# home's away-record lock, and refuses:
+# - while one of the four says away; quiet is a present captain;
+# - when that cannot be known: a flag or record is a link or not a regular file, a
+#   record is damaged, a state folder cannot be read, or the parent binding is
+#   missing, invalid, or leads nowhere. The refusal names what to repair.
+# ON A MACHINE WHOSE PARENT HOME IS ELSEWHERE A RELEASE IS NOT HELD BACK WHILE THE
+# CAPTAIN IS AWAY: the away record of a home on another machine cannot be read
+# here, so only the homes on this machine count and the gap stays open there.
+# fm_afk_contract_captain_present (bin/fm-afk-contract.sh) owns the answer about the
+# records; only its exit status 0 means present, and this rule alone also goes on
+# for its result `remote`. Nothing is locked or written in the top home, so a
+# captain who leaves in the seconds between the last read and the write is not
+# seen. A new hold can follow, but work may have started by then.
+#
 # ONE KEYED-ANSWER INTAKE, FED BY EVERY CHANNEL.
 # "A keyed answer resolves its matching captain-held task" is a single
 # capability, owned here and nowhere else. `answers` reads
@@ -117,9 +133,9 @@
 # fourth field selects the result: empty or `done` completes the task, `release`
 # lifts the hold so held work resumes, and `defer` puts the call off without
 # closing it; anything else is skipped. A literal `later` from a channel that
-# sends no mode, `done`, or `release` is a deferral. A `release` line while the
-# away-posture record exists is reported as `refused:` under the same
-# attended-only rule as `answer --release` and feeds nothing. A key that names
+# sends no mode, `done`, or `release` is a deferral. A `release` line that the
+# attended-only rule above stops is reported as `refused: <task> (<reason>)`, its
+# reason free of control characters, and feeds nothing. A key that names
 # no task, a task that is not held for the captain, or a task already closed is
 # reported as `skipped:` and feeds nothing. A replayed delivery whose answer digest and requested
 # close mode both match the newest record is reported `closed:` and is a no-op;
@@ -268,7 +284,8 @@
 # answer this particular hold. It adds the structured PR link and atomically
 # records data/<task>/hold-pr-policy.json: schema fm-hold-pr.v1, task, url, on,
 # action, fingerprint (SHA-256 of the shown reason, title without its structured
-# links, hold-set timestamp and resolution count), occurrence.
+# links, hold-set timestamp and resolution count), occurrence, and, once a stopped
+# release was reported, unknown_reported (UTC).
 # `close` asserts the task contains only the decision; `release` preserves
 # unfinished work. `terminal` accepts either merge or unmerged closure.
 # No policy is inferred from links or prose. Re-holding invalidates the policy,
@@ -276,8 +293,11 @@
 # A policy that can no longer settle is removed: silently once the task is done
 # or no longer a captain hold, and with a non-zero exit naming the cause when
 # the question changed or the PR ended in the other terminal state.
-# A `release` policy waits while the home is away, like `answer --release`, and
-# a later settle-pr applies it. Only github.com PRs supported
+# A `release` policy follows the attended-only rule above, and a later settle-pr
+# applies it. While away it waits silently, since the return ends that. When the
+# rule cannot know whether the captain is away, nothing but a repair ends the wait,
+# so settle-pr then exits non-zero naming the task and the reason, at most once in
+# 24 hours for one policy. Only github.com PRs supported
 # by the contribution observer qualify. settle-pr reads that observer's durable,
 # validated terminal evidence, never caller-supplied state or a captain answer.
 # It records forge-closed/forge-released reconciliation evidence before changing
@@ -1542,18 +1562,74 @@ apply_pending_retained_artifact() {  # <task-id>
   esac
 }
 
-# A captain hold is released only in an attended session. The away daemon flag
-# (state/.afk, bin/fm-wake-lib.sh fm_afk_mode) and the posture record
-# (state/.afk-contract, bin/fm-afk-contract.sh mode) are both read: either one
-# reading away refuses, a quiet record is a present captain, and no record is
-# attended. The check runs before any write, so a refusal leaves the hold and
-# the body untouched.
-RELEASE_AWAY_REASON='the away-posture record exists, and a captain hold is released only by the captain in an attended session; retry --release after the return archives the record'
-release_attended() {
-  if [ -e "$STATE/.afk" ] && [ "$(fm_afk_mode "$STATE")" = away ]; then
-    return 1
+# The header's ATTENDED-ONLY RELEASE. release_attended is true when a release may
+# go on; otherwise RELEASE_STOPPED_BY is away or unknown and RELEASE_REFUSAL is
+# the one-line reason. It writes nothing, so a refusal leaves the hold and the
+# body untouched.
+RELEASE_STOPPED_BY=
+RELEASE_REFUSAL=
+stop_release() {  # <away|unknown> <what stopped it>
+  local why
+  RELEASE_STOPPED_BY=$1
+  if [ "$1" = away ]; then
+    why="$2; retry --release after the return"
+  else
+    why="whether the captain is away cannot be known because $2; repair that, a parent binding through secondmate provisioning, then retry --release"
   fi
-  ! fm_afk_contract_away_present "$STATE"
+  RELEASE_REFUSAL=$(sanitize_field "a captain hold is released only by the captain in an attended session, and $why")
+}
+
+# Read one home's daemon flag as strictly as its record: what the path is comes
+# first, because fm_afk_mode reads through a link.
+release_flag_allows() {  # <state-dir> <whose flag>
+  local flag="$1/.afk"
+  if [ -L "$flag" ] || { [ -e "$flag" ] && [ ! -f "$flag" ]; }; then
+    stop_release unknown "$2 is not a regular file"
+  elif [ -e "$flag" ] && [ "$(fm_afk_mode "$1")" = away ]; then
+    stop_release away "$2 exists"
+  else
+    return 0
+  fi
+  return 1
+}
+
+release_attended() {
+  local top
+  if ! fm_afk_contract_captain_present "$FM_HOME" "$STATE"; then
+    case "$FM_AFK_CONTRACT_PRESENCE" in
+      remote) ;;
+      away) stop_release away "$FM_AFK_CONTRACT_PRESENCE_REASON"; return 1 ;;
+      *) stop_release unknown "$FM_AFK_CONTRACT_PRESENCE_REASON"; return 1 ;;
+    esac
+  fi
+  top=$FM_AFK_CONTRACT_TOP_HOME
+  release_flag_allows "$STATE" 'the away flag' || return 1
+  [ ! "$top" -ef "$FM_HOME" ] || return 0
+  release_flag_allows "$top/state" "the away flag of the top home $top"
+}
+
+# Whether a release policy may be applied now, with the away-record lock held
+# when it may. A lock somebody holds is a wait like away: the next poll retries.
+settle_release_allowed() {  # <task-id> <policy>
+  if release_attended; then
+    fm_afk_contract_lock_hold "$STATE" 1 2>/dev/null || return 1
+    if release_attended; then return 0; fi
+  fi
+  [ "$RELEASE_STOPPED_BY" = away ] || report_unknown_release "$1" "$2"
+  return 1
+}
+
+# Fail with the reason a release policy is stopped, unless this policy did so
+# within the last 24 hours. The policy itself keeps the time, so it goes with it.
+report_unknown_release() {  # <task-id> <policy>
+  local now=${FM_CAPTAIN_HOLD_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)} tmp
+  jq -e --arg now "$now" '(try (($now | fromdateiso8601) - (.unknown_reported | fromdateiso8601))
+    catch 86400) | . < 0 or . >= 86400' "$2" >/dev/null || return 0
+  tmp=$(umask 077; mktemp "$DATA/$1/.hold-pr-policy.XXXXXX") \
+    && jq --arg now "$now" '.unknown_reported = $now' "$2" > "$tmp" \
+    && mv -f -- "$tmp" "$2" \
+    || fail "cannot record that the PR policy for $1 is stopped: $RELEASE_REFUSAL"
+  fail "the PR policy for $1 cannot release its hold: $RELEASE_REFUSAL"
 }
 
 close_answered() {  # <task-id> <release-0-or-1>
@@ -1603,13 +1679,13 @@ command_answer() {
   validate_slug task-id "$id"
   [ -z "$question" ] || valid_question_sha256 "$question" || fail "--question-sha256 $QUESTION_SHA256_RULE"
   if [ "$release" = 1 ] && ! release_attended; then
-    fail "task $id stays held: $RELEASE_AWAY_REASON"
+    fail "task $id stays held: $RELEASE_REFUSAL"
   fi
   load_decision "$decision_file"
   acquire_task_control_lock "$id"
   if [ "$release" = 1 ]; then
     fm_afk_contract_lock_hold "$STATE" || fail "task $id stays held: the away-posture record is locked"
-    release_attended || fail "task $id stays held: $RELEASE_AWAY_REASON"
+    release_attended || fail "task $id stays held: $RELEASE_REFUSAL"
   fi
   require_tasks_axi
   task_show "$id" || fail "captain-held task $id is absent from this home's configured backlog (data directory $DATA)"
@@ -2031,7 +2107,7 @@ command_answers() {
       continue
     fi
     if [ "$release_flag" = --release ] && ! release_attended; then
-      printf 'refused: %s (%s)\n' "$key" "$RELEASE_AWAY_REASON"
+      printf 'refused: %s (%s)\n' "$key" "$RELEASE_REFUSAL"
       skipped=$((skipped + 1))
       continue
     fi
@@ -2360,9 +2436,7 @@ command_settle_pr() {
   esac
   observed=$(printf '%s' "$evidence" | jq -r .checked_at)
   action=$(jq -r .action "$policy")
-  if [ "$action" = release ]; then
-    release_attended && fm_afk_contract_lock_hold "$STATE" 1 2>/dev/null && release_attended || return 0
-  fi
+  [ "$action" != release ] || settle_release_allowed "$id" "$policy" || return 0
   occurrence=$(jq -r .occurrence "$policy")
   fingerprint=$(jq -r .fingerprint "$policy")
   if [ "$action" = close ]; then mode=forge-closed; else mode=forge-released; fi
