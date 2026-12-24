@@ -1625,10 +1625,11 @@ report_unknown_release() {  # <task-id> <policy>
   local now=${FM_CAPTAIN_HOLD_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)} tmp
   jq -e --arg now "$now" '(try (($now | fromdateiso8601) - (.unknown_reported | fromdateiso8601))
     catch 86400) | . < 0 or . >= 86400' "$2" >/dev/null || return 0
-  tmp=$(umask 077; mktemp "$DATA/$1/.hold-pr-policy.XXXXXX") \
+  if ! { tmp=$(umask 077; mktemp "$DATA/$1/.hold-pr-policy.XXXXXX") \
     && jq --arg now "$now" '.unknown_reported = $now' "$2" > "$tmp" \
-    && mv -f -- "$tmp" "$2" \
-    || fail "cannot record that the PR policy for $1 is stopped: $RELEASE_REFUSAL"
+    && mv -f -- "$tmp" "$2"; }; then
+    fail "cannot record that the PR policy for $1 is stopped: $RELEASE_REFUSAL"
+  fi
   fail "the PR policy for $1 cannot release its hold: $RELEASE_REFUSAL"
 }
 
