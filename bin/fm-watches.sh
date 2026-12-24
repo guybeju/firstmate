@@ -43,7 +43,7 @@
 # about. Open hits share one backlog row, watch-<id>-hit-<n>, held parked with no
 # date, so bin/fm-wait-relay.sh raises it until every hit is cleared.
 #
-# clear, edit and retire run only in the session that holds this home's session
+# clear, edit, retire and disarm run only in the session that holds this home's session
 # lock; the supervision branch may run them while the captain is away.
 # clear <pr-url> reads the pull request itself: <sha> must be its current head,
 # or its final head once merged, its list of changed files must be complete, and
@@ -60,12 +60,20 @@
 # run, and saves `seen` after each. A commit that touches no watched path is
 # passed. One that does is passed only when it is the merge commit of a merged
 # pull request into that branch whose final head was cleared; every other one is
-# written down as an open hit in the same step that moves `seen`. It also
-# compares open pull requests into the branch, once for each head, and the pull
-# request of each head-of trigger.
-# It prints one line for each new hit row, for work left for the next run, and for
-# everything it could not read, on standard output. Silence means that it looked
-# and there is nothing to do.
+# written down as an open hit in the same step that moves `seen`. A merge commit
+# made by hand can hold changes that its pull request does not, and is passed like
+# any other when that pull request was cleared. A commit whose list of files is not
+# complete is always a hit. It also compares open pull requests into the branch,
+# once for each head, and the pull request of each head-of trigger.
+# It prints on standard output, at once, one line for each new hit row and for
+# anything it could not write. What it could not read or compare, and work left for
+# the next run, it tells at most once an hour for the same watch, trigger and kind
+# of failure, whichever commit or pull request it was (state/.watches-told; a note
+# that cannot be used silences nothing). When its own time ran out, what it could
+# not read is work left, not a failure. So silence means that it looked and there is
+# nothing new, or that it said within the last hour that it could not look.
+# Each run starts after the last watch that the run before finished in its time
+# (state/.watches-last), so a slow one does not keep the others from their turn.
 #
 # A record is written to a temporary file and renamed, under one lock for all
 # homes of this machine (state/.watches.lock in the top home). The newest 40
@@ -93,6 +101,8 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 WATCHES="$DATA/watches"
 COMPARED="$STATE/.watches-compared"
+TOLD="$STATE/.watches-told"
+LAST="$STATE/.watches-last"
 COMMAND=${1:-}
 
 # shellcheck source=bin/fm-watches-lib.sh
@@ -617,6 +627,35 @@ say() {
   printf 'watches: %s\n' "$1"
 }
 
+# Say a line unless the same <key> was told in the last hour, and note it. Only a
+# note with a time that is neither older nor in the future counts, so a line is
+# never held back because the note is damaged or could not be written.
+say_hourly() {  # <key> <line>
+  local now at key kept='' known=0
+  now=$(date +%s)
+  if [ -f "$TOLD" ]; then
+    while read -r at key; do
+      [[ "$at" =~ ^[1-9][0-9]{0,11}$ ]] && [ "$at" -le "$now" ] && [ $((now - at)) -lt 3600 ] || continue
+      kept+="$at $key"$'\n'
+      [ "$key" != "$1" ] || known=1
+    done 2>/dev/null < "$TOLD"
+  fi
+  [ "$known" -eq 0 ] || return 0
+  say "$2"
+  [ ! -d "$TOLD" ] || return 0
+  { printf '%s%s %s\n' "$kept" "$now" "$1" > "$TOLD.tmp" && mv -f -- "$TOLD.tmp" "$TOLD"; } 2>/dev/null || return 0
+}
+
+# Say that something could not be looked at. Once the time for the forge is used
+# up, that is why, and it is work left for the next run.
+unread() {  # <id> <k> <kind> <line>
+  if out_of_time; then
+    say_hourly "$1 $2 left" "watch $1: the time of this check is used up; trigger $2 is left for the next run"
+  else
+    say_hourly "$1 $2 $3" "watch $1: $4"
+  fi
+}
+
 # Read through a store for this run, so that two triggers on one branch ask the
 # forge once. Sets GOT to the file that holds the answer.
 get_once() {  # <api-path> <jq-filter> [--paginate]
@@ -649,7 +688,7 @@ new_commits() {  # <repo> <seen> <tip>
 }
 
 # The files one commit changed against its first parent, into <out>. Returns 1
-# when unread, 2 when cut short: GitHub lists at most 3000, and gives no count, so
+# when unread, 2 when <out> may be cut short: GitHub lists at most 3000, and gives no count, so
 # the changed lines of the list are compared with those of the whole commit.
 commit_files() {  # <repo> <sha> <out>
   get_once "repos/${1#*/}/commits/$2?per_page=100" \
@@ -691,28 +730,33 @@ out_of_time() { [ "$(date +%s)" -ge "$FM_WATCHES_DEADLINE" ]; }
 # record whose `seen` is not <seen> any more is left as it is: another run was
 # faster, or the trigger was dropped.
 walk_commit() {  # <id> <k> <repo> <branch> <commit> <seen>
-  local id=$1 k=$2 repo=$3 branch=$4 commit=$5 seen=$6 rc=0 files='[]' hit=true
+  local id=$1 k=$2 repo=$3 branch=$4 commit=$5 seen=$6 rc=0 files hit=true note=''
   LANDED_PR='' LANDED_HEAD=''
   commit_files "$repo" "$commit" "$WORK/files" || rc=$?
-  [ "$rc" -ne 1 ] || { say "watch $id: commit $commit in $repo could not be read"; return 1; }
-  if [ "$rc" -eq 0 ]; then
-    compare_record "$branch" "" "" "$WORK/files" || { say "watch $id: commit $commit: $FM_WATCHES_ERROR"; return 1; }
-    files=$(watched_files "$k")
-    [ "$files" != '[]' ] || hit=false
-  fi
-  if [ "$files" != '[]' ] && ! landed_by "$repo" "$branch" "$commit"; then
-    say "watch $id: the pull request of commit $commit in $repo could not be read"
+  [ "$rc" -ne 1 ] || { unread "$id" "$k" commit "commit $commit in $repo could not be read"; return 1; }
+  compare_record "$branch" "" "" "$WORK/files" \
+    || { unread "$id" "$k" compare "commit $commit: $FM_WATCHES_ERROR"; return 1; }
+  files=$(watched_files "$k")
+  [ "$rc" -eq 2 ] || [ "$files" != '[]' ] || hit=false
+  if [ "$hit" = true ] && ! landed_by "$repo" "$branch" "$commit"; then
+    unread "$id" "$k" landed "the pull request of commit $commit in $repo could not be read"
     return 1
+  fi
+  # The pull request is then only named: a clear of it must not close this hit.
+  if [ "$rc" -eq 2 ]; then
+    note="the list of its files is not complete${LANDED_PR:+; it landed through $LANDED_PR}"
+    LANDED_PR='' LANDED_HEAD=''
   fi
   change "$id" "$HIT_JQ"'
     if any(.triggers[]; .k == $k and .seen == $seen) | not then .
     else (.triggers[] | select(.k == $k) | .seen) = $commit
       | if ($hit | not) or ($pr != "" and cleared($pr; $head; $k)) then .
-        else ({commit: $commit} + (if $pr == "" then {} else {pr: $pr, head: $head} end) + evidence) as $new
+        else ({commit: $commit} + (if $note == "" then {} else {text: $note[:200]} end)
+            + (if $pr == "" then {} else {pr: $pr, head: $head} end) + evidence) as $new
           | if $pr != "" and any(.hits[]; same_open) then (.hits[] | select(same_open)) += $new
             else add_hit($new) end end
     end' --argjson k "$k" --arg seen "$seen" --arg commit "$commit" --argjson hit "$hit" --arg pr "$LANDED_PR" \
-    --arg head "$LANDED_HEAD" --argjson files "$files" --arg at "$(now_utc)" \
+    --arg head "$LANDED_HEAD" --arg note "$note" --argjson files "$files" --arg at "$(now_utc)" \
     || { say "watch $id: $FM_WATCHES_ERROR"; return 1; }
   [ "$(query 'any(.triggers[]; .k == $k and .seen == $commit)' --argjson k "$k" --arg commit "$commit")" = true ]
 }
@@ -724,16 +768,16 @@ watched_files() {  # <k>: the changed files that trigger k watches
 walk() {  # <id> <k> <repo> <branch> <seen>
   local id=$1 k=$2 repo=$3 branch=$4 seen=$5 rc=0 commit
   local -a commits
-  branch_tip "$repo" "$branch" || { say "watch $id: the tip of $branch in $repo could not be read"; return 0; }
+  branch_tip "$repo" "$branch" || { unread "$id" "$k" tip "the tip of $branch in $repo could not be read"; return 0; }
   [ "$TIP" != "$seen" ] || return 0
   new_commits "$repo" "$seen" "$TIP" || rc=$?
   case "$rc" in
     0) ;;
     2)
-      say "watch $id: $seen is no longer on $branch in $repo; read the branch, then drop trigger $k and add it again"
+      say_hourly "$id $k lost" "watch $id: $seen is no longer on $branch in $repo; read the branch, then drop trigger $k and add it again"
       return 0
       ;;
-    *) say "watch $id: the new commits of $branch in $repo could not be read"; return 0 ;;
+    *) unread "$id" "$k" commits "the new commits of $branch in $repo could not be read"; return 0 ;;
   esac
   read -r -d '' -a commits <<< "$COMMITS"
   for commit in "${commits[@]:0:5}"; do
@@ -742,7 +786,8 @@ walk() {  # <id> <k> <repo> <branch> <seen>
     seen=$commit
     commits=("${commits[@]:1}")
   done
-  [ "${#commits[@]}" -eq 0 ] || say "watch $id: ${#commits[@]} commits of $branch in $repo are left for the next run"
+  [ "${#commits[@]}" -eq 0 ] \
+    || say_hourly "$id $k left" "watch $id: ${#commits[@]} commits of $branch in $repo are left for the next run"
 }
 
 # Record that the pull request, at this head, needs a read. An open hit of the
@@ -762,16 +807,16 @@ open_prs() {  # <id> <k> <repo> <branch>
   local id=$1 k=$2 repo=$3 branch=$4 number head url files rows
   get_once "repos/${repo#*/}/pulls?state=open&base=$branch&per_page=100" \
     '.[] | [.number, .head.sha] | @tsv' --paginate \
-    || { say "watch $id: the open pull requests into $branch in $repo could not be read"; return 0; }
+    || { unread "$id" "$k" pulls "the open pull requests into $branch in $repo could not be read"; return 0; }
   rows=$(cat "$GOT")
   while IFS=$'\t' read -r number head; do
     [ -n "$head" ] || continue
     url="https://$repo/pull/$number"
     ! grep -qsxF "$id $k $url $head" "$COMPARED" || continue
-    ! out_of_time || { say "watch $id: open pull requests into $branch in $repo are left for the next run"; return 0; }
+    ! out_of_time || { unread "$id" "$k" pull ""; return 0; }
     { fm_watches_pr_files "$repo" "$number" "$head" "$branch" "$WORK/files" \
       && compare_record "$branch" "$url" "$head" "$WORK/files"; } \
-      || { say "watch $id: $FM_WATCHES_ERROR"; continue; }
+      || { unread "$id" "$k" pull "$FM_WATCHES_ERROR"; continue; }
     files=$(watched_files "$k")
     [ "$files" = '[]' ] || pr_hit "$id" "$k" "$url" "$head" "$files" || continue
     printf '%s %s %s %s\n' "$id" "$k" "$url" "$head" >> "$COMPARED"
@@ -780,14 +825,15 @@ open_prs() {  # <id> <k> <repo> <branch>
 
 head_of() {  # <id> <k> <pr-url>
   local repo=${3#https://} number=${3##*/}
-  fm_watches_pr_read "${repo%/pull/*}" "$number" || { say "watch $1: $FM_WATCHES_ERROR"; return 0; }
+  fm_watches_pr_read "${repo%/pull/*}" "$number" || { unread "$1" "$2" pull "$FM_WATCHES_ERROR"; return 0; }
   [ "$FM_WATCHES_PR_STATE" = closed ] || pr_hit "$1" "$2" "$3" "$FM_WATCHES_PR_HEAD" '[]'
 }
 
 check_watch() {  # <id>
   local id=$1 rows k kind repo branch seen pr
   fm_watches_record_read "$WATCHES/$id.json" "$id" || {
-    say "record $(fm_watches_quote "$WATCHES/$id.json" 4096) cannot be used: $FM_WATCHES_ERROR"
+    say_hourly "record $(fm_watches_quote "$id" 4096) $FM_WATCHES_ERROR" \
+      "record $(fm_watches_quote "$WATCHES/$id.json" 4096) cannot be used: $FM_WATCHES_ERROR"
     return 0
   }
   REC=$FM_WATCHES_RECORD
@@ -803,18 +849,23 @@ check_watch() {  # <id>
 }
 
 command_check() {
-  local id
-  local -a ids=()
+  local id before='' last=''
+  local -a ids=() later=()
   # The forge gets the first 14 of the 30 seconds that the watcher gives a check,
   # and the backlog the time up to 24. The tests shorten the first.
   FM_WATCHES_DEADLINE=$(($(date +%s) + ${FM_WATCHES_FORGE_SECONDS:-14}))
   CHECK_END=$(($(date +%s) + 24))
-  [ -d "$WATCHES" ] || { say "data/watches is missing, so nothing was compared"; return 0; }
-  fm_watches_ids "$DATA" || { say "$FM_WATCHES_ERROR"; return 0; }
-  ids=(${FM_WATCHES_IDS[@]+"${FM_WATCHES_IDS[@]}"})
-  for id in ${ids[@]+"${ids[@]}"}; do
-    check_watch "$id"
+  [ -d "$WATCHES" ] || { say_hourly "folder missing" "data/watches is missing, so nothing was compared"; return 0; }
+  fm_watches_ids "$DATA" || { say_hourly "folder $FM_WATCHES_ERROR" "$FM_WATCHES_ERROR"; return 0; }
+  [ ! -f "$LAST" ] || read -r before 2>/dev/null < "$LAST"
+  for id in ${FM_WATCHES_IDS[@]+"${FM_WATCHES_IDS[@]}"}; do
+    if [[ "$id" > "$before" ]]; then ids+=("$id"); else later+=("$id"); fi
   done
+  for id in ${ids[@]+"${ids[@]}"} ${later[@]+"${later[@]}"}; do
+    check_watch "$id"
+    if [ -z "$last" ] || ! out_of_time; then last=$id; fi
+  done
+  [ "$last" = "$before" ] || printf '%s\n' "$last" > "$LAST" || say "state/.watches-last could not be written"
   [ -s "$COMPARED" ] || return 0
   { tail -n 1000 "$COMPARED" > "$COMPARED.tmp" && mv -f -- "$COMPARED.tmp" "$COMPARED"; } \
     || say "state/.watches-compared could not be written"
@@ -837,6 +888,7 @@ command_arm() {
 }
 
 command_disarm() {
+  keeper_only "turning the check off"
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-check-unregister.sh" watches || exit 1
 }
 

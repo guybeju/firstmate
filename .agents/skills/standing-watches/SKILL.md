@@ -32,12 +32,14 @@ Do not record one for work that has a next step now, which is an ordinary backlo
    A clear covers one head only, so a new push to the pull request needs a new read.
 4. When the change is not fine, leave the hit open and file or dispatch the work that puts it right.
 
-A line that says something could not be read is not a hit and not a pass: the check looks again on its next run, and a line that stays needs a look at its cause.
+A line that says something could not be read is not a hit and not a pass: the check looks again on its next run, and says the same failure at most once an hour.
+Silence therefore means that it looked and found nothing new, or that it said within the last hour that it could not look, so a line that comes back after an hour needs a look at its cause.
+A line that says work is left for the next run needs nothing, unless it keeps coming back.
 When the watch no longer finds its last compared commit on the branch, the history was rewritten: read the branch, then drop the trigger and add it again with `edit`.
 
 ## Who may clear it
 
-Only the session that keeps the home clears, edits, or retires its watches, because the clear says that this home looked.
+Only the session that keeps the home clears, edits, or retires its watches, or turns the check off with `disarm`, because the clear says that this home looked.
 A worker reports what it found and leaves the clear to firstmate, and another home asks the keeping home for a read.
 The supervision branch may do it only while the captain is away.
 Never clear a hit to make a line or a row go away.

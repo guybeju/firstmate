@@ -1262,9 +1262,10 @@ Each home keeps its own as `data/watches/<id>.json`, and `bin/fm-watches.sh` is 
 The [`standing-watches` skill](../.agents/skills/standing-watches/SKILL.md) says when to record one and what to do with a hit.
 
 A watch has one or more triggers: changed `paths` on a branch, the `head` of one pull request, or a condition that a `person` reports.
-`bin/fm-watches.sh arm` writes `state/watches.check.sh` and binds it through the existing authenticated watcher-check mechanism, so no extra daemon or scheduler is installed; `disarm` removes it.
+`bin/fm-watches.sh arm` writes `state/watches.check.sh` and binds it through the existing authenticated watcher-check mechanism, so no extra daemon or scheduler is installed; `disarm`, run by the session that keeps the home, removes it.
 The check compares new commits and open pull requests on github.com, only reads there, and records every match that was not cleared as an open hit.
-It prints a line for a new hit and, on every run, for whatever it could not read, so an unreachable forge wakes firstmate on each poll until it answers again.
+It prints a line for a new hit at once, and at most once an hour for the same watch, trigger, and kind of failure when it could not look or left work for its next run.
+Silence therefore means that it looked and found nothing new, or that it said within the last hour that it could not look.
 
 Each live watch keeps one backlog row held until its review date, and the open hits of a watch share one more row, which [`bin/fm-wait-relay.sh`](captain-hold-lifecycle.md) raises like any other parked row without a date.
 With `config/backlog-backend=manual` no row is written: the command or the check prints the row to add or close, and nothing raises a hit again after that one line.

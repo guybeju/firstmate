@@ -15,6 +15,7 @@ command -v tasks-axi >/dev/null 2>&1 || { echo "skip: tasks-axi not found"; exit
 TMP_ROOT=$(fm_test_tmproot fm-watches)
 WATCHES="$ROOT/bin/fm-watches.sh"
 REPO=github.com/acme/widgets
+REAL_DATE=$(command -v date)
 FAKEBIN=$(fm_fakebin "$TMP_ROOT/fake")
 ln -s /bin/bash "$FAKEBIN/claude"
 export GH_DIR="$TMP_ROOT/gh"
@@ -26,7 +27,8 @@ mkdir -p "$GH_DIR"
 # state, merged_at, merge_commit_sha, base, repo, head, names, files, cut, moves}]}
 # with commits in the order they reach the branch. `cut` leaves the last file out
 # of the list only; `moves` changes the head once the list was read; a call whose
-# path matches the expression in $GH_DIR/fails is refused.
+# path matches the expression in $GH_DIR/fails is refused, and one that matches
+# $GH_DIR/hangs gets no answer in time.
 cat > "$FAKEBIN/gh" <<'SH'
 #!/usr/bin/env bash
 set -u
@@ -36,8 +38,9 @@ if [ "$1 $2 $3 $4 $5" != "api --method GET --hostname github.com" ] || [ "$7" !=
   exit 9
 fi
 path=$6 filter=$8 paginate=${9:-}
-[ ! -e "$GH_DIR/hangs" ] || exec sleep 60
-if [ -s "$GH_DIR/fails" ] && printf '%s\n' "$path" | grep -qE -f "$GH_DIR/fails"; then
+hits() { [ -s "$GH_DIR/$1" ] && printf '%s\n' "$path" | grep -qE -f "$GH_DIR/$1"; }
+! hits hangs || exec sleep 60
+if hits fails; then
   echo 'HTTP 502' >&2
   exit 1
 fi
@@ -92,6 +95,7 @@ model() {  # <jq-edit> [jq-args...]
 
 forge_new() {  # the branch starts at commit 1
   : > "$GH_DIR/fails"
+  : > "$GH_DIR/hangs"
   : > "$GH_DIR/log"
   jq -n --arg one "$(sha 1)" '{tip: $one, commits: [{sha: $one, parents: [], files: []}], pulls: []}' > "$GH_DIR/model.json"
 }
@@ -181,6 +185,15 @@ keeper_ok() {
 
 check() {  # <home>: sets OUT to standard output alone, as the watcher reads it
   OUT=$(FM_HOME="$1" PATH="$FAKEBIN:$PATH" "$WATCHES" check 2>/dev/null) || true
+}
+
+# The same, with a clock that is <seconds> ahead.
+check_later() {  # <home> <seconds>
+  mkdir -p "$1/bin"
+  printf '#!/bin/bash\n[ "$*" = +%%s ] || exec %q "$@"\necho $(($(%q +%%s) + %s))\n' \
+    "$REAL_DATE" "$REAL_DATE" "$2" > "$1/bin/date"
+  chmod +x "$1/bin/date"
+  OUT=$(FM_HOME="$1" PATH="$1/bin:$FAKEBIN:$PATH" "$WATCHES" check 2>/dev/null) || true
 }
 
 silent() {  # <home> <why>
@@ -303,19 +316,6 @@ EDITS
   pass "S10: repo and branch have a strict form, checked before any forge call"
 }
 
-test_record_file_must_be_private_whole_and_small() {
-  local home file
-  home=$(new_home file)
-  file="$home/data/watches/w1.json"
-  reason() {
-    lib "$home" 'fm_watches_record_read "$1" w1 && echo accepted || printf "%s" "$FM_WATCHES_ERROR"' "$file"
-    assert_contains "$OUT" "$1" "$2"
-  }
-  put "$home" w1
-  chmod 0644 "$file"
-  reason "not a private file" "a record others can read was accepted"
-  put "$home" w1
-  ln "$file" "$home/data/second-name"
 test_r1_a_hit_names_only_a_row_of_its_own_watch() {
   local home row
   home=$(new_home r1)
@@ -349,6 +349,19 @@ test_r2_a_pull_request_field_holds_one_url() {
   pass "R2: a pull request field holds exactly one URL"
 }
 
+test_record_file_must_be_private_whole_and_small() {
+  local home file
+  home=$(new_home file)
+  file="$home/data/watches/w1.json"
+  reason() {
+    lib "$home" 'fm_watches_record_read "$1" w1 && echo accepted || printf "%s" "$FM_WATCHES_ERROR"' "$file"
+    assert_contains "$OUT" "$1" "$2"
+  }
+  put "$home" w1
+  chmod 0644 "$file"
+  reason "not a private file" "a record others can read was accepted"
+  put "$home" w1
+  ln "$file" "$home/data/second-name"
   reason "not a private file" "a record with a second name was accepted"
   rm -f "$home/data/second-name"
   mv "$file" "$home/data/elsewhere"
@@ -458,19 +471,6 @@ test_s1_every_home_and_always_the_own_one_is_read() {
   pass "S1: own records are always read, and a home nobody else reads may not add or arm"
 }
 
-test_a_broken_record_anywhere_is_named() {
-  local main mate
-  main=$(new_home broken-main)
-  mate=$(new_home broken-mate)
-  listed "$mate" "$main" mate
-  put "$mate" fine
-  printf '{' > "$mate/data/watches/fine.json"
-  read_all "$main"
-  assert_contains "$OUT" "$mate/data/watches/fine.json" "the broken record was not named"
-  assert_contains "$OUT" "not valid JSON" "the reason is missing"
-  rm -f "$mate/data/watches/fine.json"
-  put "$mate" Bad_Name
-  read_all "$main"
 test_r3_a_home_that_lost_its_parent_may_not_add_or_arm() {
   local main lost child away
   local -a add=(--title T --then L --review 2027-01-31 --person P)
@@ -492,6 +492,19 @@ test_r3_a_home_that_lost_its_parent_may_not_add_or_arm() {
   pass "R3: a home whose way to the top home is broken may not add or arm; a remote parent is fine"
 }
 
+test_a_broken_record_anywhere_is_named() {
+  local main mate
+  main=$(new_home broken-main)
+  mate=$(new_home broken-mate)
+  listed "$mate" "$main" mate
+  put "$mate" fine
+  printf '{' > "$mate/data/watches/fine.json"
+  read_all "$main"
+  assert_contains "$OUT" "$mate/data/watches/fine.json" "the broken record was not named"
+  assert_contains "$OUT" "not valid JSON" "the reason is missing"
+  rm -f "$mate/data/watches/fine.json"
+  put "$mate" Bad_Name
+  read_all "$main"
   assert_contains "$OUT" "Bad_Name" "a record with an unusable name was passed over"
   rm -f "$mate/data/watches/Bad_Name.json"
   rmdir "$mate/data/watches"
@@ -598,6 +611,7 @@ test_s5_only_the_keeping_session_judges() {
     refused "$1" "$home" clear w1 "https://$REPO/pull/7" --head "$(sha 9)" --read --text x
     refused "$1" "$home" edit w1 --then other
     refused "$1" "$home" retire w1
+    refused "$1" "$home" disarm
   }
   judge "session lock"
   printf '1\n' > "$home/state/.lock"
@@ -609,7 +623,7 @@ test_s5_only_the_keeping_session_judges() {
   ok "$home" clear w1 "https://$REPO/pull/7" --head "$(sha 9)" --read --text x
   unset FM_SUPERVISION_ACTOR
   assert_equals 1 "$(get "$home" w1 '.clears | length')" "the branch could not clear while the captain is away"
-  pass "S5: clear, edit and retire need the home's own session, or the branch while away"
+  pass "S5: clear, edit, retire and disarm need the home's own session, or the branch while away"
 }
 
 test_record_text_runs_nothing_and_opens_nothing() {
@@ -811,7 +825,8 @@ test_every_failure_of_the_check_prints_a_line() {
   land 2 1 .github/x
   put_paths "$home" w1
   seen="\"$(sha 1)\""
-  says() {  # <failing path> <text>
+  says() {  # <failing path> <text>, an hour or more after the one before
+    rm -f "$home/state/.watches-told"
     printf '%s\n' "$1" > "$GH_DIR/fails"
     check "$home"
     : > "$GH_DIR/fails"
@@ -827,8 +842,7 @@ test_every_failure_of_the_check_prints_a_line() {
   says 'pulls/7/files' "pull/7"
   says 'pulls/7$' "pull/7"
   model '.pulls[0].cut = true'
-  check "$home"
-  assert_contains "$OUT" "pull/7 could not be read in full" "a short list was silent"
+  says none "pull/7 could not be read in full"
   model 'del(.pulls[0].cut)'
   check "$home"
   assert_equals 1 "$(get "$home" w1 '[.hits[] | select(.pr)] | length')" "a list once cut short was taken as compared"
@@ -850,12 +864,20 @@ test_a_commit_list_cut_short_is_a_hit() {
   home=$(new_home cut by-hand)
   forge_new
   land 2 1 README.md .github/x
-  model '.commits[1].cut = true'
-  put_paths "$home" w1
+  land 3 2 .github/y README.md
+  model '.commits[1,2].cut = true'
+  pull 7 merged 9 3 .github/y README.md
+  put_paths "$home" w1 '.clears = [{pr: "https://github.com/acme/widgets/pull/7", head: "'"$(sha 9)"'",
+    k: [1], verdict: "read", by: "main", at: "x", text: "x"}]'
   check "$home"
   assert_contains "$OUT" "was met" "a commit with a short list passed"
-  assert_equals "[\"$(sha 2)\",[],null]" "$(get "$home" w1 '.hits[0] | [.commit, .files, .pr]')" "the hit was recorded otherwise"
-  pass "a commit whose file list is cut short counts as a hit"
+  assert_equals "[[\"$(sha 2)\",[],null],[\"$(sha 3)\",[\".github/y\"],null]]" \
+    "$(get "$home" w1 '[.hits[] | [.commit, .files, .pr]]')" "the hits were recorded otherwise"
+  ok "$home" list w1
+  assert_contains "$OUT" "list of its files is not complete; it landed through https://$REPO/pull/7" "the pull request is not named"
+  keeper_ok "$home" clear w1 --commit "$(sha 3)" --read --text x
+  assert_contains "$OUT" "open hits left: 1" "the hit could not be cleared by its commit"
+  pass "a commit whose file list is cut short is a hit, cleared or not, and shows what is known"
 }
 
 test_open_pull_requests_are_compared_once_for_each_head() {
@@ -1003,7 +1025,9 @@ test_arm_registers_the_check_and_disarm_removes_it() {
   OUT=$(env -u FM_HOME PATH="$FAKEBIN:$PATH" "$home/state/watches.check.sh" 2>/dev/null)
   assert_contains "$OUT" "watch w1 was met" "the registered check does not check"
   ok "$home" arm
-  ok "$home" disarm
+  refused "session lock" "$home" disarm
+  assert_present "$home/state/watches.check.sh" "another session removed the check"
+  keeper_ok "$home" disarm
   assert_absent "$home/state/watches.check.sh" "disarm left the check"
   assert_absent "$home/state/watches.check-trust" "disarm left the registration"
   pass "arm registers the check with the watcher, and disarm removes it"
@@ -1015,16 +1039,134 @@ test_a_forge_that_hangs_does_not_silence_the_check() {
   forge_new
   put_paths "$home" w1
   put_paths "$home" w2
-  : > "$GH_DIR/hangs"
+  printf '.\n' > "$GH_DIR/hangs"
   start=$SECONDS
   export FM_WATCHES_FORGE_SECONDS=2
   check "$home"
   unset FM_WATCHES_FORGE_SECONDS
-  rm -f "$GH_DIR/hangs"
   [ $((SECONDS - start)) -lt 10 ] || fail "the check took $((SECONDS - start)) seconds"
   assert_contains "$OUT" "watch w1" "the first watch was silent"
   assert_contains "$OUT" "watch w2" "the watch without time left was silent"
   pass "a forge that hangs is told well inside the time of a check"
+}
+
+test_r4_the_same_failure_is_told_once_an_hour() {
+  local home
+  home=$(new_home hourly by-hand)
+  forge_new
+  put_paths "$home" w1
+  printf 'git/ref\n' > "$GH_DIR/fails"
+  check "$home"
+  assert_contains "$OUT" "tip of main" "a first failure was silent"
+  silent "$home" "the same failure was told twice in an hour"
+  check_later "$home" 3000
+  assert_equals "" "$OUT" "the same failure was told again within the hour"
+  check_later "$home" 3700
+  assert_contains "$OUT" "tip of main" "after an hour the failure was not told again"
+  check "$home"
+  assert_contains "$OUT" "tip of main" "a note from the future kept a failure silent"
+  pull 7 open 9 0 README.md
+  printf 'git/ref\npulls/7/files\n' > "$GH_DIR/fails"
+  check "$home"
+  assert_contains "$OUT" "pull/7 could not be read" "another failure waited for the hour"
+  assert_not_contains "$OUT" "tip of main" "another failure repeated the first one"
+  pull 8 open 10 0 .github/x
+  check "$home"
+  assert_contains "$OUT" "watch w1 was met: hit 1" "a hit during an outage waited"
+  assert_not_contains "$OUT" "could not be read" "a hit during an outage repeated the failures"
+  pass "R4: the same failure is told once an hour; another one and a hit at once"
+}
+
+test_r4_only_the_kind_of_failure_counts() {
+  local home
+  home=$(new_home kinds by-hand)
+  forge_new
+  land 2 1 .github/a
+  land 3 2 .github/b
+  put_paths "$home" w1
+  put_paths "$home" w2
+  printf 'commits/%s[?]\n' "$(sha 2)" > "$GH_DIR/fails"
+  check "$home"
+  assert_contains "$OUT" "watch w1: commit $(sha 2)" "the first watch was silent"
+  assert_contains "$OUT" "watch w2: commit $(sha 2)" "another watch was taken for the same"
+  printf 'commits/%s[?]\n' "$(sha 3)" > "$GH_DIR/fails"
+  check "$home"
+  assert_not_contains "$OUT" "could not be read" "another commit was taken for another kind of failure"
+  assert_contains "$OUT" "watch w1 was met" "the commit that could be read was not told"
+  : > "$GH_DIR/fails"
+  printf '{' > "$home/data/watches/w2.json"
+  check "$home"
+  assert_contains "$OUT" "not valid JSON" "a broken record was silent"
+  put_paths "$home" w2 '.title = 5'
+  check "$home"
+  assert_contains "$OUT" "unknown field value" "another reason was taken for the same failure"
+  silent "$home" "the same reason was told twice in an hour"
+  pass "R4: watch, trigger and kind are compared, not commit ids"
+}
+
+test_r4_a_note_that_cannot_be_used_silences_nothing() {
+  local home note
+  home=$(new_home note by-hand)
+  forge_new
+  put_paths "$home" w1
+  note="$home/state/.watches-told"
+  printf 'git/ref\n' > "$GH_DIR/fails"
+  check "$home"
+  printf 'x\377 %s' "$(tr -d '0-9\n' < "$note")" > "$note"
+  check "$home"
+  assert_contains "$OUT" "tip of main" "a damaged note kept a failure silent"
+  silent "$home" "a damaged note was not put right"
+  rm -f "$note"
+  mkdir "$note"
+  check "$home"
+  assert_contains "$OUT" "tip of main" "a note that cannot be read kept a failure silent"
+  check "$home"
+  assert_contains "$OUT" "tip of main" "a note that cannot be written kept a failure silent"
+  pass "R4: when the note of what was told is of no use, the check speaks"
+}
+
+test_r4_time_that_runs_out_is_not_a_failure() {
+  local home path
+  home=$(new_home time by-hand)
+  forge_new
+  land 2 1 .github/a
+  pull 7 open 9 0 README.md
+  pull 5 open 8 0 README.md
+  put_paths "$home" w1
+  put "$home" w2 'del(.triggers[0,2])'
+  export FM_WATCHES_FORGE_SECONDS=2
+  for path in git/ref compare/ 'commits/[0-9a-f]*[?]' 'commits/.*/pulls' pulls/7/files 'pulls/7$' 'pulls[?]' 'pulls/5$'; do
+    rm -f "$home/state/.watches-told"
+    printf '%s\n' "$path" > "$GH_DIR/hangs"
+    check "$home"
+    assert_contains "$OUT" "left for the next run" "work left at $path was not told"
+    assert_not_contains "$OUT" "could not be read" "time that ran out at $path was told as a failure"
+  done
+  unset FM_WATCHES_FORGE_SECONDS
+  : > "$GH_DIR/hangs"
+  printf 'pulls[?]\n' > "$GH_DIR/fails"
+  check "$home"
+  assert_contains "$OUT" "could not be read" "a real failure hid behind the time that ran out"
+  pass "R4: the check's own time running out is work left, not a failure"
+}
+
+test_each_run_starts_after_the_last_watch_it_finished() {
+  local home
+  home=$(new_home turns by-hand)
+  forge_new
+  land 2 1 .github/a
+  put_paths "$home" w1 '.triggers[0].repo = "github.com/acme/slow"'
+  put_paths "$home" w2
+  put_paths "$home" w3
+  printf 'acme/slow\n' > "$GH_DIR/hangs"
+  export FM_WATCHES_FORGE_SECONDS=2
+  check "$home"
+  assert_not_contains "$OUT" "was met" "the slow watch left time for the others"
+  check "$home"
+  assert_contains "$OUT" "watch w2 was met" "a watch behind a slow one never gets a turn"
+  assert_contains "$OUT" "watch w3 was met" "the last watch never gets a turn"
+  unset FM_WATCHES_FORGE_SECONDS
+  pass "a slow watch does not keep the ones behind it from their turn"
 }
 
 test_skipped_homes_are_named_and_forge_calls_only_read() {
@@ -1052,10 +1194,13 @@ else
   fm_test_run \
     test_record_form_is_strict \
     test_s10_repo_and_branch_have_a_strict_form \
+    test_r1_a_hit_names_only_a_row_of_its_own_watch \
+    test_r2_a_pull_request_field_holds_one_url \
     test_record_file_must_be_private_whole_and_small \
     test_s2_paths_are_compared_as_text \
     test_match_results_are_told_apart \
     test_s1_every_home_and_always_the_own_one_is_read \
+    test_r3_a_home_that_lost_its_parent_may_not_add_or_arm \
     test_a_broken_record_anywhere_is_named \
     test_s8_writer_keeps_the_readers_limits \
     test_add_writes_a_private_record_and_one_row \
@@ -1081,8 +1226,10 @@ else
     test_a_row_that_fails_is_told_and_made_later \
     test_arm_registers_the_check_and_disarm_removes_it \
     test_a_forge_that_hangs_does_not_silence_the_check \
+    test_r4_the_same_failure_is_told_once_an_hour \
+    test_r4_only_the_kind_of_failure_counts \
+    test_r4_a_note_that_cannot_be_used_silences_nothing \
+    test_r4_time_that_runs_out_is_not_a_failure \
+    test_each_run_starts_after_the_last_watch_it_finished \
     test_skipped_homes_are_named_and_forge_calls_only_read
 fi
-    test_r1_a_hit_names_only_a_row_of_its_own_watch \
-    test_r2_a_pull_request_field_holds_one_url \
-    test_r3_a_home_that_lost_its_parent_may_not_add_or_arm \
