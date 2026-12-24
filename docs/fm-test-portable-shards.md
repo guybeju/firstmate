@@ -20,8 +20,9 @@ That workflow uploads no timing artifact, so the job logs are the only source.
 Each serial hint is the slowest passing `duration_ms` per script across those runs.
 None of the five runs was green as a whole, and in three of them serial shard 4 was cancelled at its 30-minute cap, so its scripts after the cancellation point have samples only from the other two runs.
 One file's passing duration varied by up to about 1.8x between these runs, which is why per-file maxima rather than medians are the packing weights.
-Six serial hints are exceptions.
-`tests/fm-pr-merge-top-home.test.sh` (74826 ms) is newer than those runs, and its hint is the slower of two passing samples, from run [51581770722](https://github.com/guybeju/firstmate/actions/runs/51581770722); run [51564997281](https://github.com/guybeju/firstmate/actions/runs/51564997281) had 70301 ms.
+Seven serial hints are exceptions.
+`tests/fm-pr-merge-top-home.test.sh` (88934 ms) is newer than those runs, and its hint is the slowest of three passing samples, from run [51636675471](https://github.com/guybeju/firstmate/actions/runs/51636675471); runs [51564997281](https://github.com/guybeju/firstmate/actions/runs/51564997281) and [51581770722](https://github.com/guybeju/firstmate/actions/runs/51581770722) had 70301 and 74826 ms.
+`tests/fm-watches.test.sh` (105684 ms) is newer than those runs, and its hint is its one passing sample, also from run [51636675471](https://github.com/guybeju/firstmate/actions/runs/51636675471).
 `tests/fm-test-run.test.sh` (437766 ms) moved here from the parallel lanes on 2026-12-21, and its hint comes from the five runs of the parallel refresh.
 `tests/fm-harness-liveness-drift-live-e2e.test.sh` (1309 ms) and `tests/fm-secondmate-busy-contract-live-e2e.test.sh` (90000 ms) failed in every one of those runs, so they keep their earlier hints, which are above every failed sample.
 `tests/fm-captain-hold-top-home.test.sh` (49038 ms) is newer than those runs, and its hint is its one passing sample, from run [51592129453](https://github.com/guybeju/firstmate/actions/runs/51592129453) of 2026-12-24.
@@ -56,8 +57,8 @@ Refresh `portable_parallel_weight_hints` with the slowest completed `duration_ms
 The slowest serial member is `tests/fm-remote-secondmate-lifecycle-e2e.test.sh`, whose 1080396 ms hint alone fills most of a shard's modeled budget.
 Known limit: run [49606107065](https://github.com/guybeju/firstmate/actions/runs/49606107065) recorded a passing 1545573 ms sample of that suite, against 938937 to 1002557 ms in the other four runs of the parallel refresh.
 That sample is over the packing budget on its own, so no lane assignment fits it and the hint stays at 1080396 ms; a runner that slow brings its shard close to the 30-minute cap.
-With `tests/fm-test-run.test.sh` added, the serial hints sum to about 279 minutes, which fourteen serial shards could hold under the 20-minute packing target with only about 2 seconds left in each, so there are fifteen; read the current packing from `--check-coverage`.
-As of 2026-12-24 the fifteen serial shards have about 82 seconds of modeled room each, about 20 minutes in all, which is about 27 more unmeasured suites at the default weight; after that the guard refuses and a sixteenth shard is due.
+With `tests/fm-test-run.test.sh` added, the serial hints sum to about 281 minutes, which is more than the 280 that fourteen serial shards hold under the 20-minute packing target, so there are fifteen; read the current packing from `--check-coverage`.
+As of 2026-12-24 the fifteen serial shards have about 74 seconds of modeled room each, about 18 minutes in all, which is about 24 more unmeasured suites at the default weight; after that the guard refuses and a sixteenth shard is due.
 This is a packing estimate from per-file maxima, not a successful whole-shard timing or a guarantee of future headroom.
 
 ## Portable serial remainder
