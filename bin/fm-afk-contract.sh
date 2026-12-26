@@ -29,12 +29,19 @@
 # cannot tell from its own record. fm_afk_contract_captain_present is the one
 # answer for an action that needs a captain who is present: it reads this home's
 # record and then the one in the top home's state folder, found with
-# fm_firstmate_root_home (bin/fm-wake-lib.sh). It is true only when both say
-# present; otherwise the captain is away, or it cannot be known: a state folder
-# cannot be read, a record is damaged, a link, or not a regular file, the parent
-# binding is missing or leads nowhere, or a parent home is on another machine. It
-# takes no lock and writes nothing in the other home. Everything else here, the
-# away merge authority included, is about one home's own record.
+# fm_firstmate_root_home (bin/fm-wake-lib.sh). ONLY EXIT STATUS 0 MEANS PRESENT.
+# It returns 1 for every other result, which FM_AFK_CONTRACT_PRESENCE names:
+#   away     one of the two records says so
+#   unknown  it cannot be known: a state folder cannot be read, a record is
+#            damaged, a link, or not a regular file, or the parent binding is
+#            missing, invalid, or leads nowhere
+#   remote   every record on this machine says present, but the top home here has
+#            a parent on another machine, whose record nobody here can read
+# A caller that goes on for anything but exit status 0 accepts that result by its
+# name and refuses every name it does not know. Only the attended-only release of
+# bin/fm-captain-hold.sh does, for remote. The function takes no lock and writes
+# nothing in the other home. Everything else here, the away merge authority
+# included, is about one home's own record.
 #
 # ENTRY IS THE GO. `/afk` itself is the captain's go: `enter` writes the record
 # in the same turn, before any other work, and never waits for a further human
@@ -280,48 +287,61 @@ fm_afk_contract_record_presence() {  # <state-dir>
   fi
 }
 
-# Set FM_AFK_CONTRACT_TOP_HOME to the top home above <home>, <home> itself when it
-# has no parent. Returns 1 with FM_AFK_CONTRACT_PRESENCE_REASON when the top home
-# is not on this machine or cannot be found.
+# Set FM_AFK_CONTRACT_TOP_HOME to the top home on this machine above <home>, <home>
+# itself when nothing is above it here, and FM_AFK_CONTRACT_TOP_PARENT to none, or
+# to remote when that top home has a parent on another machine. Returns 1 with
+# FM_AFK_CONTRACT_PRESENCE_REASON when the top home cannot be found.
 # shellcheck disable=SC2034 # The reason is a public result of its caller below.
 fm_afk_contract_find_top_home() {  # <home>
   local home=$1 root
-  FM_AFK_CONTRACT_TOP_HOME=
   if ! root=$(fm_afk_contract_lock_helpers && fm_firstmate_root_home "$home"); then
     FM_AFK_CONTRACT_PRESENCE_REASON="the parent binding of $home does not lead to a top home"
   elif [ -e "$root/.fm-secondmate-parent" ] || [ -L "$root/.fm-secondmate-parent" ]; then
-    # The walk stops below a parent on another machine, so a binding that is
-    # still there where it ended is a remote one.
-    FM_AFK_CONTRACT_PRESENCE_REASON="the parent home of $root is on another machine"
+    # The walk refuses every invalid binding and stops only below a parent on
+    # another machine, so a binding that is still there where it ended is a valid
+    # remote one.
+    FM_AFK_CONTRACT_TOP_HOME=$root
+    FM_AFK_CONTRACT_TOP_PARENT=remote
+    return 0
   elif [ -e "$root/.fm-secondmate-home" ] || [ -L "$root/.fm-secondmate-home" ]; then
     FM_AFK_CONTRACT_PRESENCE_REASON="the secondmate home $root has no parent binding"
   else
     FM_AFK_CONTRACT_TOP_HOME=$root
+    FM_AFK_CONTRACT_TOP_PARENT=none
     return 0
   fi
   return 1
 }
 
 # True only when the captain is known to be present for <home> (the header's IS
-# THE CAPTAIN PRESENT). Sets FM_AFK_CONTRACT_PRESENCE to present, away, or
-# unknown, and for the last two FM_AFK_CONTRACT_PRESENCE_REASON to a phrase that
-# names the record that is away or what could not be read.
+# THE CAPTAIN PRESENT). Sets FM_AFK_CONTRACT_PRESENCE to present, away, unknown, or
+# remote, and for the last three FM_AFK_CONTRACT_PRESENCE_REASON to a phrase that
+# names the record that is away, what could not be read, or the home whose parent
+# is elsewhere. For present and remote FM_AFK_CONTRACT_TOP_HOME is the top home on
+# this machine.
 # shellcheck disable=SC2034 # Public results consumed by sourcing callers.
 fm_afk_contract_captain_present() {  # <home> <state-dir>
   local home=$1 state=$2 whose='the away-posture record'
   FM_AFK_CONTRACT_PRESENCE_REASON=
+  FM_AFK_CONTRACT_TOP_HOME=
+  FM_AFK_CONTRACT_TOP_PARENT=
   FM_AFK_CONTRACT_PRESENCE=$(fm_afk_contract_record_presence "$state")
   if [ "$FM_AFK_CONTRACT_PRESENCE" = present ]; then
     if ! fm_afk_contract_find_top_home "$home"; then
       FM_AFK_CONTRACT_PRESENCE=unknown
       return 1
     fi
-    [ ! "$FM_AFK_CONTRACT_TOP_HOME" -ef "$home" ] || return 0
-    whose="the away-posture record of the top home $FM_AFK_CONTRACT_TOP_HOME"
-    FM_AFK_CONTRACT_PRESENCE=$(fm_afk_contract_record_presence "$FM_AFK_CONTRACT_TOP_HOME/state")
+    if [ ! "$FM_AFK_CONTRACT_TOP_HOME" -ef "$home" ]; then
+      whose="the away-posture record of the top home $FM_AFK_CONTRACT_TOP_HOME"
+      FM_AFK_CONTRACT_PRESENCE=$(fm_afk_contract_record_presence "$FM_AFK_CONTRACT_TOP_HOME/state")
+    fi
   fi
   case "$FM_AFK_CONTRACT_PRESENCE" in
-    present) return 0 ;;
+    present)
+      [ "$FM_AFK_CONTRACT_TOP_PARENT" = remote ] || return 0
+      FM_AFK_CONTRACT_PRESENCE=remote
+      FM_AFK_CONTRACT_PRESENCE_REASON="the parent home of $FM_AFK_CONTRACT_TOP_HOME is on another machine"
+      ;;
     away) FM_AFK_CONTRACT_PRESENCE_REASON="$whose exists" ;;
     *) FM_AFK_CONTRACT_PRESENCE_REASON="$whose cannot be read" ;;
   esac
