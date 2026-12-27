@@ -238,6 +238,19 @@
 # data/watch-overrides.jsonl; when that fails the merge is refused. The line says
 # that the merge was allowed, not that it landed, and the watch stays open.
 #
+# EXPECTED CHECKS. An empty list of checks is green, so a merge right after a push
+# would pass with nothing run when GitHub names no required check, as on a plan
+# without branch protection. config/expected-checks in the top home of this machine
+# names the checks that have to report, for every home here, with and without a
+# task. One check a line: <host>/<owner>/<repo> <check name>, where the name is the
+# rest of the line and may hold spaces. Blank lines and lines that start with # are
+# skipped. Repositories are compared without regard to capitals, names exactly.
+# Such a check is treated as a required one: when it has not reported at the
+# verified head the merge is refused, and only --allow-missing waives it. Without
+# the file, or a line for the repository, nothing changes. A file that is a link or
+# no regular file, cannot be read or has a line of another form refuses every
+# GitHub merge, and so does a top home that cannot be found.
+#
 # WITHOUT A TASK. --no-task stands in the place of the task id and merges a GitHub
 # pull request that no task record names, such as one that a cloud session opened.
 # The captain's word is needed for each such pull request, also for guybeju/myshape
@@ -263,7 +276,8 @@
 #   - when it comes from a fork.
 # A record, home, registry or backlog that cannot be read refuses. Records and rows
 # are searched for the pull request's URL, not for a bare number.
-# Without any check the output says that no checks ran, and nothing is refused for it.
+# Without any check the output says that no checks ran, and nothing is refused for
+# it unless a check is required or expected.
 # Before the forge gets a write, one line with the time, pull request, head, method
 # and state of the checks goes to this home's data/merges-without-task.jsonl; when
 # that fails nothing is merged. The line says that the merge was allowed, not that
@@ -1418,6 +1432,8 @@ EOF
 $FM_PR_GITHUB_REQUIRED_ERROR
 EOF
   fi
+  FM_PR_GITHUB_REQUIRED=$(jq -c --argjson expected "$EXPECTED_CHECKS" '. + $expected' <<< "$FM_PR_GITHUB_REQUIRED") \
+    || { echo "error: the expected checks could not be added to the required ones" >&2; return 1; }
   if ! github_read_required_producers "$live_head"; then
     FM_PR_GITHUB_OTHER_REFUSAL=true
     refusals="$refusals  - required check producers at head $live_head could not be read
@@ -1727,6 +1743,51 @@ require_released_captain_hold() {
   esac
 }
 
+merge_refused() {  # <reason>
+  echo "error: PR merge refused - $1" >&2
+  return 1
+}
+
+readable_record() {  # <file>
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ]
+}
+
+# --- expected checks (the header's EXPECTED CHECKS) --------------------------
+
+EXPECTED_CHECKS='[]'
+
+# Set EXPECTED_CHECKS to the checks that the top home expects for this repository,
+# as entries of the set that github_read_required_contexts reads.
+read_expected_checks() {
+  local config file answer repo
+  fm_watches_top_home || { merge_refused "$FM_WATCHES_ERROR"; return 1; }
+  config="$FM_WATCHES_TOP/config"
+  file="$config/expected-checks"
+  [ -e "$config" ] || [ -L "$config" ] || return 0
+  # In a folder that cannot be searched, a file would look as if it were not there.
+  if [ -d "$config" ] && [ -x "$config" ]; then
+    [ -e "$file" ] || [ -L "$file" ] || return 0
+  fi
+  repo=$(printf '%s' "$PR_HOST/$PR_PATH" | tr '[:upper:]' '[:lower:]')
+  # shellcheck disable=SC2016 # A jq program.
+  readable_record "$file" && answer=$(jq -Rsr --arg repo "$repo" '
+      [split("\n") | to_entries[] | select(.value | test("^(#.*|\\s*)$") | not)
+        | {line: (.key + 1)} + ((.value | select(test("[[:cntrl:]]") | not)
+            | capture("^(?<repo>[^\\s/]+/[^\\s/]+/[^\\s/]+) (?<context>\\S(.*\\S)?)$")) // {})]
+      | (map(select(.context == null))[0].line) as $bad
+      | if $bad then "line \($bad)"
+        else map(select(.repo | ascii_downcase == $repo) | {context, app_id: null}) | tojson end
+    ' "$file" 2>/dev/null) \
+    || { merge_refused "the expected checks $(fm_watches_quote "$file" 4096) cannot be read"; return 1; }
+  case "$answer" in
+    line*)
+      merge_refused "$answer of the expected checks $(fm_watches_quote "$file" 4096) is not \"<host>/<owner>/<repo> <check name>\""
+      return 1
+      ;;
+  esac
+  EXPECTED_CHECKS=$answer
+}
+
 # --- standing watches (the header's STANDING WATCHES) ------------------------
 
 WATCH_RECORDS=
@@ -1840,11 +1901,6 @@ record_watch_override() {
 
 # --- merges without a task (the header's WITHOUT A TASK) ----------------------
 
-no_task_merge_refused() {  # <reason>
-  echo "error: PR merge refused - $1" >&2
-  return 1
-}
-
 # Whether the text on stdin has the URL of this pull request. GitHub reads owner
 # and repository without regard to capitals, and no digit may follow the number.
 names_this_pull_request() {
@@ -1854,11 +1910,11 @@ names_this_pull_request() {
 # Two homes can be asked for the same pull request, so the lock is the top home's.
 hold_no_task_lock() {
   local name lock
-  fm_watches_top_home || { no_task_merge_refused "$FM_WATCHES_ERROR"; return 1; }
+  fm_watches_top_home || { merge_refused "$FM_WATCHES_ERROR"; return 1; }
   name=$(printf '%s' "$PR_HOST/$PR_PATH/$PR_NUMBER" | tr '[:upper:]' '[:lower:]' | tr / _)
   lock="$FM_WATCHES_TOP/state/.merge-no-task-$name.lock"
   fm_lock_acquire_wait "$lock" --refuse-unreapable \
-    || { no_task_merge_refused "the lock $lock could not be taken"; return 1; }
+    || { merge_refused "the lock $lock could not be taken"; return 1; }
   MERGE_CONTROL_LOCK=$lock
 }
 
@@ -1882,7 +1938,7 @@ require_registered_project() {
   own=$(basename "$FM_HOME")
   project_registry "$own" || own_registered=$?
   if [ "$own_registered" -gt 1 ] || ! registered=$(project_registry); then
-    no_task_merge_refused "the project registry ${FM_DATA_OVERRIDE:-$FM_HOME/data}/projects.md is missing or cannot be read"
+    merge_refused "the project registry ${FM_DATA_OVERRIDE:-$FM_HOME/data}/projects.md is missing or cannot be read"
     return 1
   fi
   if [ "$own_registered" -eq 0 ]; then
@@ -1894,24 +1950,20 @@ require_registered_project() {
     [ "$repository" != "$wanted" ] || return 0
     [ -n "$repository" ] || uncompared="${uncompared:+$uncompared, }$name"
   done <<< "$registered"
-  no_task_merge_refused "$PR_HOST/$PR_PATH is not the repository of a project registered in this home (data/projects.md)${uncompared:+; not compared, for want of a clone with an origin: $uncompared}"
-}
-
-readable_record() {  # <file>
-  [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ]
+  merge_refused "$PR_HOST/$PR_PATH is not the repository of a project registered in this home (data/projects.md)${uncompared:+; not compared, for want of a clone with an origin: $uncompared}"
 }
 
 # Print the pull request that a task has recorded, and the one that its status log
 # reports as ready, which the registration scan reads for the same kinds of task.
 pull_requests_of_task() {  # <state folder> <task id>
   local meta="$1/$2.meta" status="$1/$2.status"
-  readable_record "$meta" || { no_task_merge_refused "the task record $meta cannot be read"; return 1; }
+  readable_record "$meta" || { merge_refused "the task record $meta cannot be read"; return 1; }
   sed -n 's/^pr=//p' "$meta"
   case "$(sed -n 's/^kind=//p' "$meta" | tail -1)" in
     secondmate | scout) return 0 ;;
   esac
   [ -e "$status" ] || [ -L "$status" ] || return 0
-  readable_record "$status" || { no_task_merge_refused "the status log $status cannot be read"; return 1; }
+  readable_record "$status" || { merge_refused "the status log $status cannot be read"; return 1; }
   fm_dod_reported_pr_url "$status" || true
 }
 
@@ -1919,13 +1971,13 @@ pull_requests_of_task() {  # <state folder> <task id>
 refuse_recorded_in() {  # <state folder>
   local meta id found
   [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] \
-    || { no_task_merge_refused "the task records in $1 cannot be read"; return 1; }
+    || { merge_refused "the task records in $1 cannot be read"; return 1; }
   for meta in "$1"/*.meta; do
     [ -e "$meta" ] || [ -L "$meta" ] || continue
     id=$(basename "$meta" .meta)
     found=$(pull_requests_of_task "$1" "$id") || return 1
     ! names_this_pull_request <<< "$found" || {
-      no_task_merge_refused "task $id of the home ${1%/state} names $URL; merge it under that task: fm-pr-merge.sh $id $URL"
+      merge_refused "task $id of the home ${1%/state} names $URL; merge it under that task: fm-pr-merge.sh $id $URL"
       return 1
     }
   done
@@ -1934,7 +1986,7 @@ refuse_recorded_in() {  # <state folder>
 refuse_recorded_pull_request() {
   local state
   fm_watches_skipped || {
-    no_task_merge_refused "the task records of this machine cannot be read: ${FM_WATCHES_ERROR#the watches of this machine cannot be listed: }"
+    merge_refused "the task records of this machine cannot be read: ${FM_WATCHES_ERROR#the watches of this machine cannot be listed: }"
     return 1
   }
   if [ "${#FM_WATCHES_SKIPPED[@]}" -gt 0 ]; then
@@ -1963,12 +2015,12 @@ refuse_held_pull_request() {
   data=$(fm_backlog_data_absolute "$data") && fm_backlog_source_present "$data" "$data" \
     && listing=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-tasks-axi.sh" list --fields hold_kind --limit 100000 2>/dev/null) \
     && held=$(captain_held_rows <<< "$listing") \
-    || { no_task_merge_refused "$unread"; return 1; }
+    || { merge_refused "$unread"; return 1; }
   for id in $held; do
     row=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-tasks-axi.sh" show "$id" --full 2>/dev/null) \
-      || { no_task_merge_refused "$unread"; return 1; }
+      || { merge_refused "$unread"; return 1; }
     ! names_this_pull_request <<< "$row" || {
-      no_task_merge_refused "the backlog row $id is held for the captain and names $URL; that question comes first"
+      merge_refused "the backlog row $id is held for the captain and names $URL; that question comes first"
       return 1
     }
   done
@@ -1979,8 +2031,8 @@ refuse_fork() {
   answer=$(gh pr view "$URL" --json isCrossRepository --jq .isCrossRepository 2>/dev/null) || answer=
   case "$answer" in
     false) return 0 ;;
-    true) no_task_merge_refused "$URL comes from a fork" ;;
-    *) no_task_merge_refused "whether $URL comes from a fork cannot be read" ;;
+    true) merge_refused "$URL comes from a fork" ;;
+    *) merge_refused "whether $URL comes from a fork cannot be read" ;;
   esac
 }
 
@@ -1993,7 +2045,7 @@ record_merge_without_task() {
     && append_private_line "$log" "$line"; then
     return 0
   fi
-  no_task_merge_refused "the merge without a task could not be written down in $(fm_watches_quote "$log" 4096)"
+  merge_refused "the merge without a task could not be written down in $(fm_watches_quote "$log" 4096)"
 }
 
 FM_PR_MERGE_AUTHORITY=
@@ -2294,6 +2346,7 @@ else
   refuse_held_pull_request || exit 1
 fi
 read_watches || exit 1
+[ "$PROVIDER" != github ] || read_expected_checks || exit 1
 
 # Accepted confused-agent-grade limitation, as in bin/fm-lease-lib.sh, not an
 # oversight: if this lock-owning shell dies while its gh or glab child lives,

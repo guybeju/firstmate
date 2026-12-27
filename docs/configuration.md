@@ -1281,6 +1281,11 @@ The optional local, gitignored file `config/watch-block-off` in the top home of 
 An agent creates it only on the captain's word, never to get past a refusal.
 In any other home the file does nothing.
 
+The optional local, gitignored file `config/expected-checks` in the top home of this machine names checks that must have reported before `bin/fm-pr-merge.sh` merges a GitHub pull request, in every home here and with or without a task.
+It is for a repository where GitHub names no required check, such as one on a plan without branch protection: there an empty list of checks reads as green, so a merge right after a push would pass with nothing run.
+Each line is `<host>/<owner>/<repo> <check name>`; blank lines and lines that start with `#` are skipped, and the script's header owns how the lines are compared and what a damaged file does.
+Enter a name only after the check has reported once on the base branch, or every merge there is refused.
+
 Each live watch keeps one backlog row held until its review date, and the open hits of a watch share one more row, which [`bin/fm-wait-relay.sh`](captain-hold-lifecycle.md) raises like any other parked row without a date.
 With `config/backlog-backend=manual` no row is written: the command or the check prints the row to add or close, and nothing raises a hit again after that one line.
 

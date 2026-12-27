@@ -8,6 +8,9 @@
 #
 # Every home here is a throwaway directory and every forge command is a fake.
 # With names as arguments, only those test functions run.
+#
+# The checks that config/expected-checks names are tested here on both ways to
+# merge, with a task and without one.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -771,6 +774,133 @@ gh api graphql" "$(sed 's/^gh api graphql.*/gh api graphql/' "$CASE/forge.log")"
   pass "a merge with a task asks, records and says what it did before"
 }
 
+# --- the checks that config/expected-checks names, on both ways ---------------
+
+expects() {  # <line>...: what main, the top home, has in the file
+  printf '%s\n' "$@" > "$MAIN/config/expected-checks"
+}
+
+make_way() {  # <task, or no-task> <case>
+  WAY=$1
+  make_case "$2-$1"
+  [ "$WAY" = no-task ] || task "$MAIN" task-x1
+}
+
+merge_way() {  # [<argument>...]
+  if [ "$WAY" = task ]; then
+    run_args task-x1 "$PR_URL" "$@"
+  else
+    merge "$@"
+  fi
+}
+
+test_an_expected_check_that_has_not_reported_refuses() {
+  local way
+  for way in task no-task; do
+    make_way "$way" expected
+    expects '# what has to report' '' 'github.com/Acme/Widgets Back end'
+    view '.statusCheckRollup = []'
+    merge_way
+    refused "$way, no check ran" "required check 'Back end' has not reported at head $HEAD_SHA"
+    view '.statusCheckRollup = [{__typename: "CheckRun", name: "back end", status: "COMPLETED", conclusion: "SUCCESS"}]'
+    merge_way
+    refused "$way, a name in other capitals" "required check 'Back end' has not reported at head $HEAD_SHA"
+  done
+  pass "a check that is expected for the repository and has not reported refuses, with a task and without"
+}
+
+test_an_expected_check_that_reported_is_judged() {
+  local way
+  for way in task no-task; do
+    make_way "$way" expected-reported
+    expects 'github.com/acme/widgets Back end' 'github.com/acme/widgets ci'
+    view '.statusCheckRollup += [.statusCheckRollup[0] | .name = "Back end"]'
+    merge_way
+    merged "$way, reported and green"
+    make_way "$way" expected-red
+    expects 'github.com/acme/widgets Back end'
+    view '.statusCheckRollup += [.statusCheckRollup[0] | .name = "Back end" | .conclusion = "FAILURE"]'
+    merge_way
+    refused "$way, reported and red" "check 'Back end' is not green"
+    view '.statusCheckRollup[1] |= (.status = "IN_PROGRESS" | .conclusion = "")'
+    merge_way
+    refused "$way, still running" "check 'Back end' is not green"
+  done
+  pass "an expected check that reported merges when it is green, and refuses when it is red or still runs"
+}
+
+test_a_repository_without_an_expected_check_is_as_before() {
+  local way
+  for way in task no-task; do
+    make_way "$way" expected-elsewhere
+    expects 'github.com/acme/widgets-two Back end' 'git.example/acme/widgets Back end'
+    view '.statusCheckRollup = []'
+    merge_way
+    merged "$way, lines of other repositories"
+    [ "$way" = task ] || assert_contains "$ERR" "no checks ran" "an empty list is not told"
+  done
+  pass "a line about another repository changes nothing"
+}
+
+test_the_expected_checks_of_the_top_home_count_in_every_home() {
+  make_case expected-top
+  view '.statusCheckRollup = []'
+  printf 'github.com/acme/widgets Back end\n' > "$MATE/config/expected-checks"
+  merge
+  merged "a file in a home below"
+  expects 'github.com/acme/widgets Front end'
+  : > "$CASE/forge.log"
+  LOG="$MATE/data/merges-without-task.jsonl"
+  RC=0
+  ERR=$(run_from "$MATE" --no-task "$PR_URL" --expected-head "$HEAD_SHA" 2>&1 >/dev/null) || RC=$?
+  refused "from a home below" "required check 'Front end' has not reported at head $HEAD_SHA"
+  assert_not_contains "$ERR" "Back end" "the file of the home below was read"
+  pass "every home reads the expected checks of the top home, and no other file"
+}
+
+test_a_damaged_file_of_expected_checks_refuses() {
+  local way line file
+  for way in task no-task; do
+    make_way "$way" expected-damaged
+    file="$MAIN/config/expected-checks"
+    for line in 'github.com/acme/widgets' 'acme/widgets ci' 'github.com/acme/widgets/x ci' \
+      'github.com/acme/widgets  ci' 'github.com/acme/widgets ci ' ' github.com/other/thing ci' $'github.com/other/thing\tci'; do
+      expects '# a comment' "$line"
+      merge_way
+      refused "$way, line '$line'" "error: PR merge refused - line 2 of the expected checks \"$file\" is not \"<host>/<owner>/<repo> <check name>\""
+    done
+    mv "$file" "$CASE/real"
+    ln -s "$CASE/nowhere" "$file"
+    merge_way
+    refused "$way, a link" "error: PR merge refused - the expected checks \"$file\" cannot be read"
+    make_way "$way" expected-folder
+    mkdir "$MAIN/config/expected-checks"
+    merge_way
+    refused "$way, a folder" "error: PR merge refused - the expected checks \"$MAIN/config/expected-checks\" cannot be read"
+    make_way "$way" expected-config
+    mv "$MAIN/config" "$CASE/real"
+    : > "$MAIN/config"
+    merge_way
+    refused "$way, no config folder but a file" "error: PR merge refused - the expected checks \"$MAIN/config/expected-checks\" cannot be read"
+  done
+  pass "a file of expected checks that is damaged or cannot be read refuses, whatever repository the bad line names"
+}
+
+test_allow_missing_lets_one_expected_check_through() {
+  make_way task expected-waived
+  view '.statusCheckRollup = []'
+  expects 'github.com/acme/widgets Back end'
+  merge_way --allow-missing "Back end"
+  merged "the one that is waived"
+  make_way task expected-waived-one
+  view '.statusCheckRollup = []'
+  expects 'github.com/acme/widgets Back end' 'github.com/acme/widgets lint'
+  merge_way --allow-missing "Back end"
+  refused "another one is missing too" "required check 'lint' has not reported at head $HEAD_SHA"
+  assert_not_contains "$ERR" "required check 'Back end'" "the waived check still refuses"
+  pass "with a task, --allow-missing lets exactly the named expected check through"
+}
+
 if [ "$#" -gt 0 ]; then
   fm_test_run "$@"
 else
@@ -806,5 +936,11 @@ else
     test_nothing_is_left_in_state \
     test_two_runs_do_not_both_reach_the_forge \
     test_a_merge_that_did_not_land_is_not_reported_as_landed \
-    test_a_merge_with_a_task_is_as_before
+    test_a_merge_with_a_task_is_as_before \
+    test_an_expected_check_that_has_not_reported_refuses \
+    test_an_expected_check_that_reported_is_judged \
+    test_a_repository_without_an_expected_check_is_as_before \
+    test_the_expected_checks_of_the_top_home_count_in_every_home \
+    test_a_damaged_file_of_expected_checks_refuses \
+    test_allow_missing_lets_one_expected_check_through
 fi
