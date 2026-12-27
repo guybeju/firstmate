@@ -22,9 +22,15 @@
 #             commit of the branch that was compared)
 #     head    pr (a pull request URL)
 #     person  only text: a condition that a person has to report
+#     hash    files[] of {path, seen}: files of the keeping home's machine. seen is
+#             the last SHA-256 (64 lowercase hex digits), "absent", or "not-regular"
+#     exists  name, a command name or a path of that machine, and there, a boolean:
+#             whether it was there when it was last looked for
 #   hits      {n, k, at, row, and optionally pr, head, commit, text, files[],
-#             more, closed {verdict, by, at, text}}; open while it has no closed.
-#             row is null or watch-<id>-hit-<number>, the watch's own id
+#             states[], more, closed {verdict, by, at, text}}; open while it has no
+#             closed. row is null or watch-<id>-hit-<number>, the watch's own id.
+#             states says for each of files[] of a hash or exists trigger: changed,
+#             gone, not-regular or appeared
 #   clears    {pr, head, k[], verdict, by, at, text}: this pull request was read
 #             at exactly this head, for these triggers
 # Text is one line of at most 200 characters without control, format or line
@@ -36,10 +42,22 @@
 # in "/", which also matches an entry with the folder's own name (a submodule or
 # a link in its place); or one "*" that stands for any text, "/" included.
 #
+# A path of a hash or exists trigger is absolute, has no empty, "." or ".." part
+# and no "/" at its end; a command name has no "/". A record watches at most 100
+# files, each once. This library checks the form of these paths and never opens or
+# looks up one: only bin/fm-watches.sh does, in the home that keeps the record.
+# So a merge and every other home read such a record without touching a file it
+# names. By itself it matches no pull request; a hit of it that names one does.
+#
+# Code from before these two kinds takes a record that has one for not valid, and
+# then refuses every merge. Record one only after every home on this machine runs
+# a version that knows them.
+#
 # Only github.com is accepted so far. A host declared in one home's
 # config/github-hosts would make a record valid there and not valid in the next.
 #
-# No value of a record is run, opened as a path, or used as a pattern. Repo and
+# No value of a record is run or used as a pattern, and none is opened as a path
+# but the files of a hash trigger, as said above. Repo and
 # branch are the only ones that reach a forge address, and their form is checked
 # first (no "..", "?", "#", "%" or leading "-"). Every forge call is a GET.
 
@@ -58,6 +76,7 @@ _FM_WATCHES_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_WATCHES_MAX_BYTES=65536
 FM_WATCHES_MAX_RECORDS=100
 FM_WATCHES_MAX_PATHS=500
+FM_WATCHES_MAX_FILES=100
 
 FM_WATCHES_ERROR=
 FM_WATCHES_RECORD=
@@ -94,6 +113,8 @@ FM_WATCHES_JQ='
       else . - 65536 | "\\u" + (55296 + (. / 1024 | floor) | hex4) + "\\u" + (56320 + . % 1024 | hex4) end)
     | join("");
   def quoted: .[:200] | ascii;
+  def local_path: line and startswith("/") and (contains("\ufffd") | not)
+    and all(split("/")[1:][]; . != "" and . != "." and . != "..");
 '
 
 # Three lines for one whole document: the reason it is not valid, or nothing; the
@@ -121,16 +142,25 @@ _FM_WATCHES_VALID_JQ="$FM_WATCHES_JQ"'
       and (.paths | type == "array" and length > 0 and all(.[]; watched))
     elif .kind == "head" then only(["k", "kind", "text", "pr"]) and (.pr | url)
     elif .kind == "person" then only(["k", "kind", "text"]) and (.text | line)
+    elif .kind == "hash" then
+      only(["k", "kind", "text", "files"]) and (.files | type == "array" and length > 0 and all(.[];
+        only(["path", "seen"]) and (.path | local_path)
+        and (.seen | type == "string" and test("\\A([0-9a-f]{64}|absent|not-regular)\\z"))))
+    elif .kind == "exists" then
+      only(["k", "kind", "text", "name", "there"]) and (.there | type == "boolean")
+      and (.name | local_path or (line and . != "." and . != ".." and (test("[/\ufffd]") | not)))
     else false end;
   def judged: (.verdict == "read" or .verdict == "not-applicable")
     and (.by | line) and (.at | line) and (.text | line);
   def hit:
-    only(["n", "k", "at", "row", "pr", "head", "commit", "text", "files", "more", "closed"])
+    only(["n", "k", "at", "row", "pr", "head", "commit", "text", "files", "states", "more", "closed"])
     and (.k | count) and (.at | line)
     and (.row == null or (.row | own_row)) and (.pr == null or (.pr | url))
     and (.head == null or (.head | sha)) and (.commit == null or (.commit | sha))
     and (.text == null or (.text | line)) and (.more == null or (.more | type) == "number")
     and (.files == null or (.files | type == "array" and all(.[]; type == "string" and length <= 200)))
+    and (.states == null or ((.states | type == "array" and all(.[]; IN("changed", "gone", "not-regular", "appeared")))
+      and (.states | length) == (.files | length)))
     and (.closed == null
       or (.closed | only(["verdict", "by", "at", "text"]) and judged));
   def clear: only(["pr", "head", "k", "verdict", "by", "at", "text"])
@@ -147,7 +177,10 @@ _FM_WATCHES_VALID_JQ="$FM_WATCHES_JQ"'
     and (.clears | type == "array" and all(.[]; type == "object" and clear))
     and (.next_k as $k | .triggers | numbered("k"; $k))
     and (.next_n as $n | .hits | numbered("n"; $n))
-  then "" else "unknown field value" end;
+  then [.triggers[] | select(.kind == "hash") | .files[].path]
+    | if length > $max_files then "more than \($max_files) watched files"
+      elif (unique | length) < length then "a file is watched twice" else "" end
+  else "unknown field value" end;
   if length != 1 then empty else .[0]
     | reason as $reason
     | $reason,
@@ -180,7 +213,8 @@ fm_watches_record_read() {  # <file> <id>
   FM_WATCHES_ERROR="too large"
   [ "$(wc -c < "$file")" -le "$FM_WATCHES_MAX_BYTES" ] || return 1
   FM_WATCHES_ERROR="not valid JSON"
-  answer=$(jq -rs --arg id "$id" "$_FM_WATCHES_VALID_JQ" "$file" 2>/dev/null) && [ -n "$answer" ] || return 1
+  answer=$(jq -rs --arg id "$id" --argjson max_files "$FM_WATCHES_MAX_FILES" "$_FM_WATCHES_VALID_JQ" \
+    "$file" 2>/dev/null) && [ -n "$answer" ] || return 1
   {
     IFS= read -r reason
     IFS= read -r urls
@@ -345,7 +379,8 @@ fm_watches_home_listed() {
 #                 cleared, last}]; cleared is true when that trigger is cleared at
 #                 <head>, and last is the head of its last clear for this PR, or null
 #   unreadable    the comparison failed, with FM_WATCHES_ERROR
-# Returns 1 only for unreadable. A person trigger matches a PR its hits name.
+# Returns 1 only for unreadable. A person, hash or exists trigger matches a PR its
+# hits name.
 # FM_WATCHES_COVERING is the number of watches with a paths trigger on the branch.
 fm_watches_match() {  # <record-lines> <repo> <branch> <pr-url> <head> <files>
   local records=$1 repo=$2 branch=$3 pr=$4 head=$5 files=${6:-} answer

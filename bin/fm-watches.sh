@@ -20,6 +20,8 @@
 #     --paths github.com/<owner>/<repo> <branch> --path <path>... [--seen <sha>]
 #     --head-of <pr-url>
 #     --person <line>
+#     --hash <sha256sum-file>
+#     --exists <command or absolute path>
 #   each optionally followed by --note <line>; --path, --seen and --note belong
 #   to the trigger before them.
 #   <verdict> is --read or --not-applicable, with --text <line>.
@@ -36,13 +38,29 @@
 # edit adds and drops triggers; there is no change in place, so a changed trigger
 # has a new number and an old clear does not cover it. --review sets the row's
 # new date, and writes the row again when it is missing.
+#
+# --hash watches files of this machine: <sha256sum-file> is what sha256sum prints
+# for them, with absolute paths, at most 100 files in one record. It is read once
+# and copied into the record. Its values are the ones that were read and approved,
+# so a file that differs already is a hit at the first check. A file has at most
+# 4 MiB; for one that is not there yet, use --exists.
+# --exists waits until a command, by its name, or anything at a path is there. For
+# a command the PATH of the check counts, which is the watcher's, and not that of
+# the session that runs add; give a path where the two may differ.
+# add and edit refuse a file that is over the limit or cannot be read, and a command
+# or path that is there already. Nothing that a record names is ever run.
+# Record a --hash or --exists watch only after every home on this machine runs a
+# version that knows them: older code refuses every merge once it meets one.
+#
 # add and edit refuse a record that a reader would refuse, and add and arm refuse
 # in a home the registry of its parent does not list, because no other home
 # would ever read its records.
 #
 # hit records that a person trigger is met; --pr names the pull request it is
-# about. Open hits share one backlog row, watch-<id>-hit-<n>, held parked with no
-# date, so bin/fm-wait-relay.sh raises it until every hit is cleared.
+# about. For a hash or exists trigger, whose other hits the check records, it takes
+# only a hit that names a pull request. Open hits share one backlog row,
+# watch-<id>-hit-<n>, held parked with no date, so bin/fm-wait-relay.sh raises it
+# until every hit is cleared.
 #
 # clear, edit, retire and disarm run only in the session that holds this home's session
 # lock; the supervision branch may run them while the captain is away.
@@ -69,6 +87,15 @@
 # once for each head, and the pull request of each head-of trigger. While 20 hits
 # of open pull requests of one watch are uncleared, later ones wait, so that a
 # visitor cannot fill the record; a commit that lands needs no such place.
+# It reads the files of each hash trigger, in this home only, and compares them
+# with the stored values: a file that changed, is gone, or is no regular file any
+# more (a link, a folder, a pipe) is a hit, and so is a command or path of an exists
+# trigger that appeared. The hit and what was seen are written in one step, so the
+# same change is told once and a later one is a new hit. A hit names files and never
+# shows content. A file without permission, over the limit, or not read within the 5
+# seconds that all files of a run have is no hit: it is told, and its stored value
+# stays. Only the last part of a path may not be a link; folders above it are
+# followed. A command that goes away is no hit, and is one again when it comes back.
 # It prints on standard output, at once, one line for each new hit row and for
 # anything it could not write. What it could not read or compare, work left for the
 # next run, pull requests that wait and a record that is full, it tells at most once
@@ -82,8 +109,8 @@
 #
 # A record is written to a temporary file and renamed, under one lock for all
 # homes of this machine (state/.watches.lock in the top home). The newest 40
-# clears and 10 closed hits are kept, and every closed hit of a person trigger
-# that names a pull request, since that is what the trigger matches.
+# clears and 10 closed hits are kept, and every closed hit of a person, hash or
+# exists trigger that names a pull request, since that is what the trigger matches.
 # In a home whose backlog is kept by hand (config/backlog-backend=manual) no row
 # is written; the command prints the row to write or close.
 #
@@ -192,9 +219,9 @@ change() {  # <id> <jq-filter> [jq-args...]
   lock || return 1
   fm_watches_record_read "$WATCHES/$id.json" "$id" || { unlock; return 1; }
   next=$(jq -c "$@" "$FM_WATCHES_JQ $filter"'
-    | [.triggers[] | select(.kind == "person") | .k] as $people
+    | [.triggers[] | select(.kind | IN("paths", "head") | not) | .k] as $by_hit
     | .clears |= .[-40:]
-    | ([.hits[] | select(open_hit or (.pr != null and (.k as $k | any($people[]; . == $k)))) | .n]
+    | ([.hits[] | select(open_hit or (.pr != null and (.k as $k | any($by_hit[]; . == $k)))) | .n]
        + ([.hits[] | select(open_hit | not) | .n] | .[-10:])) as $kept
     | .hits |= map(select(.n as $n | any($kept[]; . == $n)))' <<< "$FM_WATCHES_RECORD") \
     || { FM_WATCHES_ERROR="the record could not be changed"; unlock; return 1; }
@@ -294,6 +321,89 @@ close_rows() {  # <rows-before>
   done <<< "$1"
 }
 
+# --- files and commands of this machine --------------------------------------
+
+MAX_FILE_BYTES=4194304
+FILES_LEFT=5
+SEEN='[]'
+
+# One word for each path on standard input, one a line: its SHA-256, absent,
+# not-regular, unreadable, too-large, or, when the limit is 0 and nothing is
+# opened, there. One process reads all files. It opens regular files only, never
+# through a link and without waiting for a pipe that took the place of one, and
+# counts the bytes itself, because a file under /proc may say 0 and never end.
+LOOK_PL='
+  use strict; use warnings;
+  use Digest::SHA; use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK O_NOCTTY);
+  my $limit = shift;
+  $| = 1;
+  sub no_file { $!{ENOENT} || $!{ENOTDIR} ? "absent" : "unreadable" }
+  sub look {
+    my ($path) = @_;
+    lstat($path) or return no_file();
+    return "there" if !$limit;
+    return "not-regular" if !-f _;
+    sysopen(my $file, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY) or return no_file();
+    return "not-regular" if !-f $file;
+    my ($sum, $size) = (Digest::SHA->new(256), 0);
+    while (1) {
+      my $got = sysread($file, my $part, 65536);
+      return "unreadable" if !defined $got;
+      return $sum->hexdigest if !$got;
+      $size += $got;
+      return "too-large" if $size > $limit;
+      $sum->add($part);
+    }
+  }
+  while (my $path = <STDIN>) { chomp $path; print look($path) . "\n" }
+'
+
+# Look at [{path, ...}] in the time that is left. Sets SEEN to the same list, each
+# with its number i and the word for it as now; one that got no word has "time" when
+# the time ran out, else "failed".
+look_at() {  # <max-bytes, or 0> <files>
+  local start left=10 rc=124 words=''
+  start=$(date +%s)
+  [ "$COMMAND" != check ] || left=$FILES_LEFT
+  if [ "$left" -gt 0 ]; then
+    rc=0
+    words=$(jq -r '.[].path' <<< "$2" \
+      | fm_run_timed "$left" perl -e "$LOOK_PL" "$1" 2>/dev/null) || rc=$?
+    FILES_LEFT=$((FILES_LEFT - ($(date +%s) - start)))
+  fi
+  SEEN=$(jq -c --arg words "$words" --arg none "$(fm_timed_out "$rc" && echo time || echo failed)" \
+    '($words | split("\n")) as $words | [to_entries[] | .value + {i: .key, now: ($words[.key] // $none)}]' <<< "$2")
+}
+
+look_at_files() { look_at "$MAX_FILE_BYTES" "$1"; }  # <files>
+
+# 0 when a command or anything at a path is there, 1 when not, 2 when a path could
+# not be looked at, which SEEN then holds.
+is_there() {  # <name>
+  local found
+  case "$1" in
+    /*)
+      look_at 0 "$(jq -cn --arg path "$1" '[{path: $path}]')"
+      case "$(jq -r '.[0].now' <<< "$SEEN")" in there) return 0 ;; absent) return 1 ;; *) return 2 ;; esac
+      ;;
+  esac
+  # type -P falls back to a file that cannot be run.
+  found=$(type -P -- "$1") && [ -x "$found" ]
+}
+
+NAMES_JQ='def names: (.[:5] | map(quoted) | join(", ")) + (if length > 5 then " and \(length - 5) more" else "" end);'
+
+# Set UNSEEN to one line for each reason in SEEN why something could not be looked
+# at: a word, a tab, and the text.
+unseen() {
+  UNSEEN=$(jq -r --argjson max "$MAX_FILE_BYTES" "$FM_WATCHES_JQ $NAMES_JQ"'
+    {"unreadable": "no permission, or an error while reading", "too-large": "over the limit of \($max) bytes",
+     "time": "the time for reading files is used up; they are left for the next run",
+     "failed": "perl with its module Digest::SHA did not run"} as $why
+    | group_by(.now)[] | select($why[.[0].now])
+    | "\(.[0].now)\t\(length) could not be looked at (\($why[.[0].now])): \(map(.path) | names)"' <<< "$SEEN")
+}
+
 # --- commands ---------------------------------------------------------------
 
 # Only the session that keeps this home may judge or change a watch.
@@ -364,10 +474,39 @@ parse_flags() {  # <allowed flags, space separated> <args...>
       --seen) on_last_trigger paths "$flag" '.[-1].seen = $value' "$2" ;;
       --head-of) new_trigger '{kind: "head", pr: $value}' "$2" ;;
       --person) new_trigger '{kind: "person", text: $value}' "$2" ;;
+      --hash) read_sums "$2"; new_trigger '{kind: "hash", files: ($value | fromjson)}' "$SUMS" ;;
+      --exists) new_trigger '{kind: "exists", name: $value, there: false}' "$2" ;;
       --note) on_last_trigger '' "$flag" '.[-1].text = $value' "$2" ;;
     esac
     shift 2
   done
+}
+
+# Read the output of sha256sum, once, into SUMS as [{path, seen}]. A file name with
+# a backslash has its line marked by one, and the name's own are doubled.
+read_sums() {  # <sha256sum-file>
+  local name wrong
+  name=$(fm_watches_quote "$1" 4096)
+  SUMS=$(head -c $((FM_WATCHES_MAX_BYTES + 1)) -- "$1" 2>/dev/null | jq -cRs --argjson max "$FM_WATCHES_MAX_BYTES" \
+    "$FM_WATCHES_JQ"'
+    def entry: if test("\\A\\\\?[0-9a-f]{64} [ *]/.*\\z") | not then null
+      else capture("\\A(?<mark>\\\\?)(?<seen>.{64}) .(?<path>.*)\\z")
+        | if .mark == "" then .
+          elif .path | test("\\A([^\\\\]|\\\\\\\\)*\\z") then .path |= gsub("\\\\\\\\"; "\\")
+          else .path = "" end
+        | if .path | local_path then {path, seen} else null end end;
+    if utf8bytelength > $max then "is over \($max) bytes"
+    elif . == "" then "is empty"
+    elif endswith("\n") | not then "is cut short: its last line has no end"
+    else split("\n")[:-1] | map(entry)
+      | index(null) as $bad | if $bad == null then . else $bad + 1 end end') \
+    || fail "the file $name cannot be read"
+  case "$SUMS" in
+    \"*) wrong=${SUMS//\"/} ;;
+    \[*) return 0 ;;
+    *) fail "line $SUMS of $name is not \"<64 hex digits>  <absolute path>\", as sha256sum writes it" ;;
+  esac
+  fail "the file $name $wrong"
 }
 
 number() { [[ "$1" =~ ^[1-9][0-9]{0,5}$ ]] || bad_usage "$2 takes a number"; }
@@ -376,6 +515,34 @@ in_memory_ok() {  # <id> <json>: the reader's rules, before anything is written
   fm_watches_id_valid "$1" || fail "$ID_FORM"
   { printf '%s\n' "$2" > "$WORK/candidate" && chmod 0600 "$WORK/candidate" \
     && fm_watches_record_read "$WORK/candidate" "$1"; } || fail "watch $1 is not written: $FM_WATCHES_ERROR"
+  [ "$(jq '((.triggers[] | select(.kind == "hash") | .files[].seen) = "0" * 64) | .hits = [] | .clears = []
+    | (tojson | utf8bytelength) <= $most or all(.triggers[]; .kind != "hash")' \
+    --argjson most $((FM_WATCHES_MAX_BYTES - 2048)) <<< "$2")" = true ] \
+    || fail "watch $1 is not written: too large, it would have no room for a hit; watch fewer files in one record"
+}
+
+refuse_unseen() {  # <what>
+  unseen
+  UNSEEN=${UNSEEN%%$'\n'*}
+  [ -z "$UNSEEN" ] || fail "$1, ${UNSEEN#*$'\t'}; nothing is written"
+}
+
+# Refuse new triggers whose files cannot be compared, or that wait for something
+# that is there already.
+look_first() {  # <triggers>
+  local files name rc
+  files=$(jq -c '[.[] | select(.kind == "hash") | .files[]]' <<< "$1")
+  if [ "$files" != '[]' ]; then
+    look_at_files "$files"
+    refuse_unseen "of the files to watch"
+  fi
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    rc=0
+    is_there "$name" || rc=$?
+    [ "$rc" -ne 0 ] || fail "$(fm_watches_quote "$name") is there already, so there is nothing to wait for"
+    [ "$rc" -eq 1 ] || refuse_unseen "of the paths to wait for"
+  done <<< "$(jq -r '.[] | select(.kind == "exists") | .name' <<< "$1")"
 }
 
 # Fill in the tip for paths triggers without --seen. The record's form was
@@ -404,11 +571,13 @@ fits_all_homes() {  # <id> <json>
   fm_watches_within_limits "$lines" || fail "$FM_WATCHES_ERROR; nothing is written"
 }
 
+TRIGGER_FLAGS="--paths --path --seen --head-of --person --hash --exists --note"
+
 command_add() {
   local id=${1:-} json
   [ "$#" -ge 1 ] || bad_usage "add needs a watch id"
   shift
-  parse_flags "--title --then --topic --review --paths --path --seen --head-of --person --note" "$@"
+  parse_flags "--title --then --topic --review $TRIGGER_FLAGS" "$@"
   [ -n "$TITLE" ] && [ -n "$THEN" ] && [ -n "$REVIEW" ] || bad_usage "add needs --title, --then and --review"
   json=$(jq -cn --arg id "$id" --arg title "$TITLE" --arg todo "$THEN" --arg topic "$TOPIC" \
     --argjson triggers "$TRIGGERS" '{v: 1, id: $id, title: $title, then: $todo}
@@ -417,6 +586,7 @@ command_add() {
          triggers: [$triggers | to_entries[] | {k: (.key + 1)} + .value], hits: [], clears: []}')
   in_memory_ok "$id" "$json"
   fm_watches_home_listed || fail "$FM_WATCHES_ERROR; nothing is written"
+  look_first "$TRIGGERS"
   fill_seen "$json"
   lock || fail "$FM_WATCHES_ERROR"
   ! record_exists "$id" && [ ! -e "$WATCHES/archive/$id.json" ] || fail "the id $id is or was in use in this home"
@@ -433,7 +603,7 @@ command_edit() {
   local id=${1:-} json
   [ "$#" -ge 2 ] || bad_usage "edit needs a watch id and a change"
   shift
-  parse_flags "--then --review --drop --paths --path --seen --head-of --person --note" "$@"
+  parse_flags "--then --review --drop $TRIGGER_FLAGS" "$@"
   keeper_only "editing a watch"
   load "$id"
   local filter='[.triggers[].k] as $known
@@ -445,6 +615,7 @@ command_edit() {
   json=$(jq -c --arg todo "$THEN" --argjson drops "$DROPS" --argjson new "$TRIGGERS" "$filter" <<< "$REC" 2>/dev/null) \
     || fail "a trigger to drop does not exist in $id"
   in_memory_ok "$id" "$json"
+  look_first "$TRIGGERS"
   fill_seen "$json"
   TRIGGERS=$(jq -c --argjson from "$(query .next_k)" '[.triggers[] | select(.k >= $from) | del(.k)]' <<< "$FILLED")
   lock || fail "$FM_WATCHES_ERROR"
@@ -463,8 +634,13 @@ command_hit() {
   [ -n "$TRIGGER" ] && [ -n "$TEXT" ] || bad_usage "hit needs --trigger and --text"
   [ -z "$PR" ] || github_pr "$PR"
   load "$id"
-  [ "$(query 'any(.triggers[]; .k == $k and .kind == "person")' --argjson k "$TRIGGER")" = true ] \
-    || fail "trigger $TRIGGER of $id is not a person trigger; the check records the others"
+  case "$(query '.triggers[] | select(.k == $k) | .kind' --argjson k "$TRIGGER")" in
+    person) ;;
+    hash|exists)
+      [ -n "$PR" ] || fail "the check records what trigger $TRIGGER of $id sees; a hit by hand names a pull request (--pr)"
+      ;;
+    *) fail "trigger $TRIGGER of $id is not a person trigger; the check records the others" ;;
+  esac
   change "$id" '.next_n as $n | .next_n += 1
     | .hits += [{n: $n, k: $k, at: $at, row: null, text: $text} + (if $pr == "" then {} else {pr: $pr} end)]' \
     --argjson k "$TRIGGER" --arg at "$(now_utc)" --arg text "$TEXT" --arg pr "$PR" \
@@ -525,7 +701,8 @@ compare_record() {  # <branch> <pr-url> <head> <files>
 }
 
 CLOSE_JQ='{verdict: $verdict, by: $by, at: $at, text: $text} as $closed
-  | def close(which): .hits |= map(if open_hit and which then .closed = $closed | del(.files, .more) else . end); .'
+  | def close(which): .hits |= map(if open_hit and which
+      then .closed = $closed | del(.files, .states, .more) else . end); .'
 
 command_clear() {
   local id=${1:-} url='' filter rows
@@ -598,18 +775,24 @@ command_list() {
       continue
     fi
     REC=$FM_WATCHES_RECORD
-    query '.id as $id
+    query "$NAMES_JQ"' .id as $id
       | "watch \($id): \(.title | @json)", "  on a hit: \(.then | @json)",
         (.triggers[] | "  trigger \(.k): "
           + (if .kind == "paths" then "\(.repo) \(.branch), compared up to \(.seen): \(.paths | map(quoted) | join(", "))"
-             elif .kind == "head" then "head of \(.pr)" else "a person reports" end)
+             elif .kind == "head" then "head of \(.pr)"
+             elif .kind == "hash" then "\(.files | length) files by SHA-256: \(.files | map(.path) | names)"
+             elif .kind == "exists" then "\(.name | quoted) appears" + (if .there then ", and it is there now" else "" end)
+             else "a person reports" end)
           + (if .text then " - \(.text | @json)" else "" end)),
         (.hits[] | select(open_hit) | "  open hit \(.n), trigger \(.k), \(.at)"
           + (if .pr then ", \(.pr)" else "" end) + (if .head then " at \(.head)" else "" end)
           + (if .commit then ", landed as \(.commit)" else "" end)
           + (if .text then " - \(.text | @json)" else "" end)
-          + (if (.files // []) == [] then "" else "\n    changed: \(.files | map(quoted) | join(", "))"
-             + (if (.more // 0) > 0 then " and \(.more) more" else "" end) end)
+          + (if (.files // []) == [] then ""
+             elif .states then "\n    files: \([.files, .states] | transpose
+               | map("\(.[0] | quoted) \(.[1] | if . == "not-regular" then "not a regular file" else . end)") | join(", "))"
+             else "\n    changed: \(.files | map(quoted) | join(", "))" end)
+          + (if (.more // 0) > 0 then " and \(.more) more" else "" end)
           + "\n    clear it: bin/fm-watches.sh clear \($id) "
           + (if .pr then "\(.pr) --head \(.head // "<sha>")" elif .commit then "--commit \(.commit)" else "--hit \(.n)" end)
           + " --read|--not-applicable --text \"<what you found>\""),
@@ -662,6 +845,15 @@ unread() {  # <id> <k> <kind> <line>
   else
     say_hourly "$1 $2 $3" "watch $1: $4"
   fi
+}
+
+# Say what a trigger could not look at, once an hour for each reason.
+tell_unseen() {  # <id> <k>
+  local why line
+  unseen
+  while IFS=$'\t' read -r why line; do
+    [ -z "$why" ] || say_hourly "$1 $2 file-$why" "watch $1: of what trigger $2 watches, $line"
+  done <<< "$UNSEEN"
 }
 
 # Say that a record was not written.
@@ -734,7 +926,9 @@ landed_by() {  # <repo> <branch> <sha>
   }
 }
 
-HIT_JQ='
+KEPT_JQ='def kept: {files: (.[:5] | map(.[:200] | until((tojson | utf8bytelength) <= 202; .[:-1]))),
+  more: ([length - 5, 0] | max)};'
+HIT_JQ="$KEPT_JQ"'
   def add_hit($hit): .next_n as $n | .next_n += 1 | .hits += [{n: $n, k: $k, at: $at, row: null} + $hit];
   def same_open: open_hit and .k == $k and (.pr | same($pr));
   def must_wait: [.triggers[] | select(.kind == "paths") | .k] as $paths
@@ -784,9 +978,7 @@ walk_commit() {  # <id> <k> <repo> <branch> <commit> <seen>
 # cut to 200 bytes as the record holds it, and how many more. The whole list can be
 # longer than one argument of a command may be.
 watched_files() {  # <k>
-  jq -c --argjson k "$1" '[.[] | select(.k == $k) | .files[]]
-    | {files: (.[:5] | map(.[:200] | until((tojson | utf8bytelength) <= 202; .[:-1]))),
-       more: ([length - 5, 0] | max)}' <<< "$FM_WATCHES_MATCHES"
+  jq -c --argjson k "$1" "$KEPT_JQ"' [.[] | select(.k == $k) | .files[]] | kept' <<< "$FM_WATCHES_MATCHES"
 }
 
 walk() {  # <id> <k> <repo> <branch> <seen>
@@ -860,6 +1052,41 @@ head_of() {  # <id> <k> <pr-url>
   [ "$FM_WATCHES_PR_STATE" = closed ] || pr_hit "$1" "$2" "$3" "$FM_WATCHES_PR_HEAD" "$NO_FILES"
 }
 
+# Compare the files of a hash trigger, and save the hit together with what was
+# seen. A file whose stored value is not the one compared any more is left as it
+# is: another run was faster, or the trigger was dropped.
+compare_files() {  # <id> <k>
+  local id=$1 k=$2 changed
+  look_at_files "$(query '.triggers[] | select(.k == $k) | .files | tojson' --argjson k "$k")"
+  tell_unseen "$id" "$k"
+  changed=$(jq -c 'map(select(.now != .seen and (.now | test("\\A([0-9a-f]{64}|absent|not-regular)\\z")))
+    | del(.path))' <<< "$SEEN")
+  [ "$changed" != '[]' ] || return 0
+  change "$id" "$HIT_JQ"'
+    ([.triggers[] | select(.k == $k) | .files][0]) as $files
+    | [$changed[] | select($files[.i].seen == .seen) | .path = $files[.i].path] as $new
+    | if $new == [] then .
+      else reduce $new[] as $one (.; (.triggers[] | select(.k == $k) | .files[$one.i].seen) = $one.now)
+        | add_hit(($new | map(.path) | kept) + {states: ($new[:5] | map(.now
+            | if . == "absent" then "gone" elif . == "not-regular" then . else "changed" end))}) end' \
+    --argjson k "$k" --argjson changed "$changed" --arg pr '' --arg head '' --arg at "$(now_utc)" || not_saved "$id"
+}
+
+# Look for the command or path of an exists trigger. Only that it appeared is a hit.
+look_for() {  # <id> <k>
+  local id=$1 k=$2 rc=0 there=true
+  is_there "$(query '.triggers[] | select(.k == $k) | .name' --argjson k "$k")" || rc=$?
+  [ "$rc" -ne 2 ] || { tell_unseen "$id" "$k"; return 0; }
+  [ "$rc" -eq 0 ] || there=false
+  [ "$(query '.triggers[] | select(.k == $k) | .there' --argjson k "$k")" != "$there" ] || return 0
+  change "$id" "$HIT_JQ"'
+    if any(.triggers[]; .k == $k and .there != $there) | not then .
+    else (.triggers[] | select(.k == $k) | .there) = $there
+      | if $there then add_hit(([.triggers[] | select(.k == $k) | .name] | kept) + {states: ["appeared"]})
+        else . end end' \
+    --argjson k "$k" --argjson there "$there" --arg pr '' --arg head '' --arg at "$(now_utc)" || not_saved "$id"
+}
+
 check_watch() {  # <id>
   local id=$1 rows k kind repo branch seen pr
   fm_watches_record_read "$WATCHES/$id.json" "$id" || {
@@ -874,6 +1101,8 @@ check_watch() {  # <id>
     case "$kind" in
       paths) walk "$id" "$k" "$repo" "$branch" "$seen"; open_prs "$id" "$k" "$repo" "$branch" ;;
       head) head_of "$id" "$k" "$pr" ;;
+      hash) compare_files "$id" "$k" ;;
+      exists) look_for "$id" "$k" ;;
     esac
   done <<< "$rows"
   follow_up "$id"
@@ -883,7 +1112,8 @@ command_check() {
   local id before='' last=''
   local -a ids=() later=()
   # The forge gets the first 14 of the 30 seconds that the watcher gives a check,
-  # and the backlog the time up to 24. The tests shorten the first.
+  # files of this machine at most 5 more, and the backlog the time up to 24. The
+  # tests shorten the first.
   FM_WATCHES_DEADLINE=$(($(date +%s) + ${FM_WATCHES_FORGE_SECONDS:-14}))
   CHECK_END=$(($(date +%s) + 24))
   [ -d "$WATCHES" ] || { say_hourly "folder missing" "data/watches is missing, so nothing was compared"; return 0; }
@@ -894,7 +1124,7 @@ command_check() {
   done
   for id in ${ids[@]+"${ids[@]}"} ${later[@]+"${later[@]}"}; do
     check_watch "$id"
-    if [ -z "$last" ] || ! out_of_time; then last=$id; fi
+    if [ -z "$last" ] || { ! out_of_time && [ "$FILES_LEFT" -gt 0 ]; }; then last=$id; fi
   done
   [ "$last" = "$before" ] || printf '%s\n' "$last" > "$LAST" || say "state/.watches-last could not be written"
   [ -s "$COMPARED" ] || return 0
