@@ -258,6 +258,7 @@ test_record_form_is_strict() {
 .triggers[1].k = 1
 .triggers[0].kind = "hash"
 .triggers[0].kind = "exists"
+.triggers[0].kind = "unknown"
 .triggers[0].extra = 1
 .triggers[0].seen = "0000001"
 .triggers[0].paths = []
@@ -1314,6 +1315,502 @@ test_each_run_starts_after_the_last_watch_it_finished() {
   pass "a slow watch does not keep the ones behind it from their turn"
 }
 
+# --- files and commands of this machine --------------------------------------
+
+add() {  # <home> <id> <trigger>...: the arguments of an add that is otherwise right
+  local home=$1 id=$2
+  shift 2
+  ADD=("$home" add "$id" --title T --then L --review 2027-01-31 "$@")
+}
+
+# Watch files as they are now, through a list that is gone once it was read.
+watch_files() {  # <home> <id> <file>...
+  local home=$1 id=$2
+  shift 2
+  sha256sum -- "$@" > "$home/sums"
+  add "$home" "$id" --hash "$home/sums"
+  ok "${ADD[@]}"
+  rm -f "$home/sums"
+}
+
+hits() { get "$1" "$2" '[.hits[] | select(.closed == null) | [.files, .states, .more]]'; }  # <home> <id>
+
+test_s15_files_and_names_have_a_strict_form() {
+  local home edit
+  home=$(new_home s15-form)
+  form() {  # <jq-edit>: sets OUT to what the reader says of the record
+    put "$home" w1 '.triggers = [
+        {k: 1, kind: "hash", files: [{path: "/a/b", seen: ("a" * 64)}, {path: "/a/c", seen: "absent"}]},
+        {k: 2, kind: "exists", name: "some-tool", there: false}] | .next_n = 2
+      | .hits = [{n: 1, k: 1, at: "x", row: null, files: ["/a/b"], states: ["changed"], more: 0}] | '"$1"
+    lib "$home" 'fm_watches_record_read "$1" w1 && echo accepted || printf "%s" "$FM_WATCHES_ERROR"' "$home/data/watches/w1.json"
+  }
+  for edit in . '.triggers[0].files[0].seen = "not-regular"' '.triggers[0].files[0].path = "/a b/$(x)*/-c\\"' \
+    '.triggers[1].name = "/a/b"' '.triggers[1].there = true' '.triggers[0].text = "why"'; do
+    form "$edit"
+    assert_equals accepted "$OUT" "a valid record was refused with $edit"
+  done
+  while IFS= read -r edit; do
+    form "$edit"
+    assert_equals "unknown field value" "$OUT" "a record was accepted with $edit"
+  done <<'EDITS'
+.triggers[0].files = []
+.triggers[0].files = {}
+.triggers[0].manifest = "/a/b"
+.triggers[0].files[0].size = 1
+.triggers[0].files[0].seen = "abc"
+.triggers[0].files[0].seen = "A" * 64
+.triggers[0].files[0].seen = null
+.triggers[0].files[0].path = "a/b"
+.triggers[0].files[0].path = "/"
+.triggers[0].files[0].path = "/a/"
+.triggers[0].files[0].path = "/a//b"
+.triggers[0].files[0].path = "/a/./b"
+.triggers[0].files[0].path = "/a/../b"
+.triggers[0].files[0].path = "/a\nb"
+.triggers[0].files[0].path = "/a\u202eb"
+.triggers[0].files[0].path = "/a\ufffdb"
+.triggers[0].files[0].path = "/" + "x" * 200
+.triggers[1].name = ""
+.triggers[1].name = "a/b"
+.triggers[1].name = "."
+.triggers[1].name = "/a/../b"
+.triggers[1].name = "a\u0007b"
+.triggers[1].name = "x" * 201
+.triggers[1].there = "no"
+.triggers[1].version = "2"
+.hits[0].states = ["SECRET"]
+.hits[0].states = ["changed", "gone"]
+.hits[0].states = "changed"
+del(.hits[0].files)
+EDITS
+  form '.triggers[0].files += [{path: "/a/b", seen: "absent"}]'
+  assert_equals "a file is watched twice" "$OUT" "a path was accepted twice"
+  form '.triggers += [{k: 3, kind: "hash", files: [{path: "/a/b", seen: "absent"}]}]'
+  assert_equals "a file is watched twice" "$OUT" "a path was accepted in two triggers"
+  form '.triggers[0].files = [range(100) | {path: "/a/\(.)", seen: "absent"}]'
+  assert_equals accepted "$OUT" "100 files were refused"
+  form '.triggers[0].files = [range(101) | {path: "/a/\(.)", seen: "absent"}]'
+  assert_equals "more than 100 watched files" "$OUT" "101 files were accepted"
+  pass "S15: watched files and names have a strict form, and nothing else is accepted beside them"
+}
+
+test_a_damaged_list_of_files_is_refused() {
+  local home sum bad
+  home=$(new_home list-form by-hand)
+  sum=$(printf '%064d' 7)
+  add "$home" w1 --hash "$home/sums"
+  refused "cannot be read" "${ADD[@]}"
+  mkdir "$home/sums"
+  refused "cannot be read" "${ADD[@]}"
+  rmdir "$home/sums"
+  : > "$home/sums"
+  refused "is empty" "${ADD[@]}"
+  printf '%s  /a/b' "$sum" > "$home/sums"
+  refused "is cut short" "${ADD[@]}"
+  for bad in "$sum  a/b" "$sum  ./b" "$sum  /a/../b" "$sum  /a//b" "$sum  /a/" "$sum /a/b" "${sum%?}  /a/b" "${sum}0  /a/b" \
+    "${sum%?}A  /a/b" "SHA256 (/a/b) = $sum" "# note" "" "$sum  /a"$'\r' "$sum  /a"$'\342\200\256'"b" "$sum  /a"$'\377'"b" \
+    "\\$sum  /a\\nb" "$sum  /$(printf '%0200d' 0)"; do
+    printf '%s  /a/fine\n%s\n' "$sum" "$bad" > "$home/sums"
+    refused "line 2 of" "${ADD[@]}"
+    assert_equals "" "$(LC_ALL=C tr -d '\n\040-\176' <<< "$OUT")" "a damaged line was printed raw"
+  done
+  printf '%s  /a/b\n%s *%s\n' "$sum" "$sum" /a/b > "$home/sums"
+  refused "a file is watched twice" "${ADD[@]}"
+  jq -nr --arg sum "$sum" 'range(101) | "\($sum)  /a/\(.)"' > "$home/sums"
+  refused "more than 100 watched files" "${ADD[@]}"
+  jq -nr --arg sum "$sum" 'range(900) | "\($sum)  /a/\(.)"' > "$home/sums"
+  refused "is over 65536 bytes" "${ADD[@]}"
+  assert_absent "$home/data/watches/w1.json" "a refused list left a record"
+  ok "$home" add w1 --title T --then L --review 2027-01-31 --person P
+  RUN=keeper refused "is over 65536 bytes" "$home" edit w1 --hash "$home/sums"
+  printf 'x\n' > "$home/sums"
+  RUN=keeper refused "line 1 of" "$home" edit w1 --hash "$home/sums"
+  # The form that sha256sum writes for a name with a backslash, and its two marks.
+  printf '%s\n' "\\$sum  $home/a\\\\b" "$sum *$home/c" > "$home/sums"
+  add "$home" w2 --hash "$home/sums"
+  ok "${ADD[@]}"
+  assert_equals "$(jq -cn --arg home "$home" '[$home + "/a\\b", $home + "/c"]')" \
+    "$(get "$home" w2 '[.triggers[0].files[].path]')" "the names were read otherwise"
+  pass "add and edit refuse an empty, damaged, too long or ambiguous list of files"
+}
+
+test_s8_files_that_cannot_be_compared_are_refused_at_once() {
+  local home sum
+  home=$(new_home list-limits by-hand)
+  sum=$(printf '%064d' 7)
+  printf 'x' > "$home/fine"
+  head -c 4194305 /dev/zero > "$home/big"
+  sha256sum "$home/fine" "$home/big" > "$home/sums"
+  add "$home" w1 --hash "$home/sums"
+  refused "over the limit of 4194304 bytes): \"$home/big\"" "${ADD[@]}"
+  ok "$home" add w1 --title T --then L --review 2027-01-31 --person P
+  RUN=keeper refused "over the limit" "$home" edit w1 --hash "$home/sums"
+  head -c 4194304 /dev/zero > "$home/big"
+  sha256sum "$home/fine" "$home/big" > "$home/sums"
+  keeper_ok "$home" edit w1 --hash "$home/sums"
+  silent "$home" "a file of exactly the limit was not compared"
+  # A record that is full before its first hit could never tell one.
+  jq -nr --arg sum "$sum" '"\ud83d\ude00" as $wide | range(98) | "\($sum)  /\(.)\($wide * 45)" + "/\($wide * 45)" + "/\($wide * 45)" + "/\("x" * 21)"' > "$home/sums"
+  add "$home" w3 --hash "$home/sums"
+  refused "too large" "${ADD[@]}"
+  if [ "$(id -u)" -ne 0 ]; then
+    printf 'x' > "$home/closed"
+    sha256sum "$home/closed" > "$home/sums"
+    chmod 000 "$home/closed"
+    add "$home" w4 --hash "$home/sums"
+    refused "no permission" "${ADD[@]}"
+  fi
+  pass "S8: add and edit refuse a file over the limit, one that cannot be read, and a record without room for a hit"
+}
+
+test_a_changed_file_is_told_once_and_a_second_change_again() {
+  local home
+  home=$(new_home file-changes)
+  printf 'SECRET one\n' > "$home/a"
+  printf 'SECRET two\n' > "$home/b"
+  watch_files "$home" w1 "$home/a" "$home/b"
+  silent "$home" "nothing changed, but the check spoke"
+  printf 'SECRET three\n' > "$home/a"
+  check "$home"
+  assert_contains "$OUT" "watch w1 was met: hit 1, backlog row watch-w1-hit-1" "a changed file was not told"
+  assert_equals "[[[\"$home/a\"],[\"changed\"],0]]" "$(hits "$home" w1)" "the hit says something else"
+  assert_equals "\"$(sha256sum "$home/a" | cut -d' ' -f1)\"" "$(get "$home" w1 '.triggers[0].files[0].seen')" "the stored value did not move"
+  silent "$home" "the same change was told twice"
+  printf 'SECRET four\n' > "$home/a"
+  check "$home"
+  assert_contains "$OUT" "watch w1 was met: hit 2" "a second change was not told"
+  assert_contains "$(row "$home" watch-w1-hit-1)" 'held: yes' "the hits have no row"
+  ok "$home" list w1
+  assert_contains "$OUT" "files: \"$home/a\" changed" "list does not name the file"
+  assert_contains "$OUT" "clear it: bin/fm-watches.sh clear w1 --hit 2 " "list does not say how to clear it"
+  assert_not_contains "$OUT$(all_records "$home")" SECRET "the content of a file was shown"
+  RUN=w refused "session lock" "$home" clear w1 --hit 1 --read --text x
+  keeper_ok "$home" clear w1 --hit 1 --read --text 'Read'
+  assert_equals '[null,null]' "$(get "$home" w1 '[.hits[0].files, .hits[0].states]')" "a closed hit kept its files"
+  keeper_ok "$home" clear w1 --hit 2 --not-applicable --text 'Read'
+  assert_not_contains "$(row "$home" watch-w1-hit-1)" 'held: yes' "the row outlived its hits"
+  silent "$home" "a cleared change was told again"
+  pass "a changed file is told once, a second change is a new hit, and neither shows content"
+}
+
+test_a_file_that_is_gone_or_replaced_is_a_hit() {
+  local home start name
+  home=$(new_home file-replaced by-hand)
+  mkdir "$home/f"
+  for name in gone link folder pipe moved; do printf '%s\n' "$name" > "$home/f/$name"; done
+  mkdir "$home/f/sub"
+  printf 'x\n' > "$home/f/sub/file"
+  watch_files "$home" w1 "$home/f/gone" "$home/f/link" "$home/f/folder" "$home/f/pipe" "$home/f/sub/file"
+  rm -f "$home/f/gone" "$home/f/folder" "$home/f/pipe" "$home/f/sub/file"
+  mv "$home/f/link" "$home/f/real"
+  ln -s "$home/f/real" "$home/f/link"
+  mkdir "$home/f/folder"
+  mkfifo "$home/f/pipe"
+  rmdir "$home/f/sub"
+  printf 'x\n' > "$home/f/sub"
+  start=$SECONDS
+  check "$home"
+  [ $((SECONDS - start)) -lt 4 ] || fail "a pipe held the check for $((SECONDS - start)) seconds"
+  assert_contains "$OUT" "was met: hit 1" "replaced files were not told"
+  assert_equals '["gone","not-regular","not-regular","not-regular","gone"]' "$(get "$home" w1 '.hits[0].states')" "the hit says something else"
+  assert_equals '["absent","not-regular","not-regular","not-regular","absent"]' "$(get "$home" w1 '[.triggers[0].files[].seen]')" \
+    "the stored values did not move"
+  ok "$home" list w1
+  assert_contains "$OUT" "\"$home/f/gone\" gone, \"$home/f/link\" not a regular file" "list does not say what happened"
+  silent "$home" "the same change was told twice"
+  printf 'gone\n' > "$home/f/gone"
+  check "$home"
+  assert_equals "[[\"$home/f/gone\"],[\"changed\"],0]" "$(hits "$home" w1 | jq -c '.[1]')" "a file that came back is no new hit"
+  pass "a file that is gone, or is now a link, a folder or a pipe, is a hit, and no pipe holds the check"
+}
+
+test_the_approved_values_count_not_those_on_the_disk() {
+  local home
+  home=$(new_home file-approved by-hand)
+  printf 'approved\n' > "$home/a"
+  printf 'approved\n' > "$home/b"
+  sha256sum "$home/a" "$home/b" > "$home/sums"
+  printf 'changed since\n' > "$home/a"
+  rm -f "$home/b"
+  add "$home" w1 --hash "$home/sums"
+  ok "${ADD[@]}"
+  assert_equals "[\"$(cut -d' ' -f1 "$home/sums" | head -n 1)\"]" "$(get "$home" w1 '[.triggers[0].files[].seen] | unique')" \
+    "add took the values from the disk"
+  assert_not_contains "$(all_records "$home")" "$home/sums" "the record points at the list"
+  sha256sum "$home/a" > "$home/sums"
+  check "$home"
+  assert_equals "[[[\"$home/a\",\"$home/b\"],[\"changed\",\"gone\"],0]]" "$(hits "$home" w1)" "a difference from before add is no hit"
+  pass "add stores the approved values, so a difference that is there already is a hit at the first check"
+}
+
+test_what_cannot_be_looked_at_is_told_and_is_no_hit() {
+  local home stored name
+  home=$(new_home file-unread by-hand)
+  mkdir "$home/f" "$home/f/shut"
+  for name in big closed shut/in changes; do printf '%s\n' "$name" > "$home/f/$name"; done
+  watch_files "$home" w1 "$home/f/big" "$home/f/closed" "$home/f/shut/in" "$home/f/changes"
+  add "$home" w2 --exists "$home/f/shut/new"
+  ok "${ADD[@]}"
+  stored=$(get "$home" w1 '[.triggers[0].files[:3][].seen]')
+  head -c 4194305 /dev/zero > "$home/f/big"
+  if [ "$(id -u)" -ne 0 ]; then
+    chmod 000 "$home/f/closed" "$home/f/shut"
+  fi
+  check "$home"
+  assert_contains "$OUT" "watch w1: of what trigger 1 watches, 1 could not be looked at (over the limit of 4194304 bytes): \"$home/f/big\"" \
+    "a file over the limit was not told"
+  assert_not_contains "$OUT" "was met" "a file that could not be read was a hit"
+  if [ "$(id -u)" -ne 0 ]; then
+    assert_contains "$OUT" "watch w1: of what trigger 1 watches, 2 could not be looked at (no permission, or an error while reading): \"$home/f/closed\", \"$home/f/shut/in\"" \
+      "files without permission were not told"
+    assert_contains "$OUT" "watch w2: of what trigger 1 watches, 1 could not be looked at (no permission" \
+      "a path that could not be looked at was silent"
+  fi
+  silent "$home" "the same failure was told twice in an hour"
+  printf 'other\n' > "$home/f/changes"
+  check "$home"
+  assert_equals "[[[\"$home/f/changes\"],[\"changed\"],0]]" "$(hits "$home" w1)" "files that cannot be read hid another one's change"
+  check_later "$home" 3700
+  assert_contains "$OUT" "over the limit" "after an hour the failure was not told again"
+  assert_equals "$stored" "$(get "$home" w1 '[.triggers[0].files[:3][].seen]')" "the value of a file that could not be read moved"
+  chmod 755 "$home/f/shut"
+  chmod 600 "$home/f/closed"
+  printf 'big\n' > "$home/f/big"
+  silent "$home" "a file that can be read again and is the same was a hit"
+  pass "a file without permission or over the limit is told once an hour, is no hit, and keeps its value"
+}
+
+test_a_file_without_an_end_is_not_read_to_the_end() {
+  local home start
+  home=$(new_home file-endless by-hand)
+  # A regular file of size 0 that goes on for gigabytes.
+  if [ -f /proc/self/pagemap ] && [ -r /proc/self/pagemap ]; then
+    mkdir -p "$home/data/watches"
+    put "$home" w1 '.triggers = [{k: 1, kind: "hash", files: [{path: "/proc/self/pagemap", seen: ("a" * 64)}]}]'
+    start=$SECONDS
+    check "$home"
+    [ $((SECONDS - start)) -lt 4 ] || fail "the check took $((SECONDS - start)) seconds"
+    assert_contains "$OUT" "over the limit of 4194304 bytes" "a file without an end was not told"
+    assert_not_contains "$OUT" "was met" "a file without an end was a hit"
+  fi
+  pass "a file whose size says 0 is read up to the limit only"
+}
+
+# Reading files gets no answer in time: a perl that never ends.
+slow_disk() {  # <home>
+  mkdir -p "$1/bin"
+  printf '#!/bin/bash\n[[ "$*" != *Digest::SHA* ]] || exec sleep 60\nexec %q "$@"\n' "$(command -v perl)" > "$1/bin/perl"
+  chmod +x "$1/bin/perl"
+}
+
+test_files_and_the_forge_do_not_use_up_each_others_time() {
+  local home start
+  home=$(new_home file-time by-hand)
+  forge_new
+  land 2 1 .github/a
+  printf 'x\n' > "$home/a"
+  watch_files "$home" w1 "$home/a"
+  watch_files "$home" w2 "$home/a"
+  put_paths "$home" w3
+  printf 'y\n' > "$home/a"
+  slow_disk "$home"
+  start=$SECONDS
+  OUT=$(FM_HOME="$home" PATH="$home/bin:$FAKEBIN:$PATH" "$WATCHES" check 2>/dev/null)
+  [ $((SECONDS - start)) -lt 12 ] || fail "a slow disk held the check for $((SECONDS - start)) seconds"
+  assert_contains "$OUT" "watch w1: of what trigger 1 watches, 1 could not be looked at (the time for reading files is used up" "the first watch was silent"
+  assert_contains "$OUT" "watch w2: of what trigger 1 watches, 1 could not be looked at (the time for reading files is used up" "the watch without time left was silent"
+  assert_contains "$OUT" "watch w3 was met" "a slow disk kept the forge from being asked"
+  assert_equals w1 "$(cat "$home/state/.watches-last")" "the next run does not begin with the watch that got no time"
+  printf '.\n' > "$GH_DIR/hangs"
+  export FM_WATCHES_FORGE_SECONDS=1
+  put_paths "$home" w0
+  rm -f "$home/state/.watches-last"
+  check "$home"
+  unset FM_WATCHES_FORGE_SECONDS
+  : > "$GH_DIR/hangs"
+  assert_contains "$OUT" "watch w1 was met" "a forge that hangs kept a file from being read"
+  pass "a slow disk and a slow forge do not use up each other's time"
+}
+
+test_strange_names_are_data() {
+  local home dir name long
+  home=$(new_home file-names by-hand)
+  dir="$home/f"
+  mkdir "$dir"
+  local -a files=()
+  for name in '$(touch ran)' '`touch ran`' 'with space' '-rf' '*' 'q"uote' 'a;touch ran' $'\303\251'; do
+    printf 'x\n' > "$dir/$name"
+    files+=("$dir/$name")
+  done
+  watch_files "$home" w1 "${files[@]}"
+  silent "$home" "a strange name was read as another file"
+  for name in "${files[@]}"; do printf 'y\n' > "$name"; done
+  check "$home"
+  assert_contains "$OUT" "was met: hit 1" "strange names were not told"
+  assert_equals '[5,5,3]' "$(get "$home" w1 '.hits[0] | [(.files | length), (.states | length), .more]')" "the hit keeps more than five names"
+  ok "$home" list w1
+  assert_contains "$OUT" "\"$dir/\$(touch ran)\" changed" "a name was changed"
+  assert_contains "$OUT" "\"$dir/*\" changed and 3 more" "the other names are not counted"
+  assert_equals "" "$(LC_ALL=C tr -d '\n\040-\176' <<< "$OUT")" "the output holds other bytes than printable ASCII"
+  assert_absent "$PWD/ran" "a name was run"
+  assert_absent "$dir/ran" "a name was run"
+  long=$'a\342\200\256b'
+  printf 'x\n' > "$dir/$long"
+  sha256sum "$dir/$long" > "$home/sums"
+  add "$home" w2 --hash "$home/sums"
+  refused "line 1 of" "${ADD[@]}"
+  for name in '$(touch ran)' '-p' '*' 'with space' 'some;touch ran'; do
+    add "$home" "x$((${#name}))" --exists "$name"
+    ok "${ADD[@]}"
+  done
+  silent "$home" "a strange command name was found"
+  assert_absent "$PWD/ran" "a command name was run"
+  add "$home" w3 --exists "$long"
+  refused "unknown field value" "${ADD[@]}"
+  assert_not_contains "$OUT" $'\342\200\256' "a direction character was printed"
+  pass "a name with shell text, a space, a star or a leading - is data, and a direction character is refused"
+}
+
+# A command that leaves a trace if anything runs it.
+tool() {  # <file> <home>
+  printf '#!/bin/sh\ntouch %q\n' "$2/ran" > "$1"
+  chmod +x "$1"
+}
+
+test_s15_a_command_that_appears_is_a_hit_and_is_never_run() {
+  local home
+  home=$(new_home appears by-hand)
+  mkdir "$home/bin"
+  look() { OUT=$(FM_HOME="$home" PATH="$home/bin:$FAKEBIN:$PATH" "$WATCHES" check 2>/dev/null) || true; }
+  add "$home" w1 --exists new-tool --exists "$home/new-file"
+  ok "${ADD[@]}"
+  look
+  assert_equals "" "$OUT" "nothing appeared, but the check spoke"
+  : > "$home/bin/new-tool"
+  look
+  assert_equals "" "$OUT" "a file that cannot be run was taken for the command"
+  tool "$home/bin/new-tool" "$home"
+  check "$home"
+  assert_equals "" "$OUT" "another PATH than that of the check counted"
+  look
+  assert_contains "$OUT" "watch w1 was met: hit 1" "a command that appeared was not told"
+  assert_equals '[[["new-tool"],["appeared"],0]]' "$(hits "$home" w1)" "the hit says something else"
+  look
+  assert_equals "" "$OUT" "the same command was told twice"
+  tool "$home/new-file" "$home"
+  look
+  assert_contains "$OUT" "watch w1 was met: hit 2" "a file that appeared was not told"
+  ok "$home" list w1
+  assert_contains "$OUT" 'files: "new-tool" appeared' "list does not name the command"
+  assert_contains "$OUT" 'trigger 1: "new-tool" appears' "list does not say what is waited for"
+  rm -f "$home/bin/new-tool"
+  look
+  assert_equals "" "$OUT" "a command that went away was a hit"
+  ln -s "$home/nowhere" "$home/other-file"
+  tool "$home/bin/new-tool" "$home"
+  look
+  assert_contains "$OUT" "watch w1 was met: hit 3" "a command that came back was not told"
+  assert_absent "$home/ran" "something named in a record was run"
+  pass "S15: a command or a file that appears is a hit, by the PATH of the check, and is never run"
+}
+
+test_add_refuses_to_wait_for_what_is_there() {
+  local home name
+  home=$(new_home there by-hand)
+  tool "$FAKEBIN/there-already" "$home"
+  ln -s "$home/nowhere" "$home/dangling"
+  for name in there-already "$home/data" "$home/dangling"; do
+    add "$home" w1 --exists "$name"
+    refused "is there already" "${ADD[@]}"
+  done
+  ok "$home" add w1 --title T --then L --review 2027-01-31 --person P
+  RUN=keeper refused "is there already" "$home" edit w1 --exists there-already
+  for name in bin/tool ./tool .. /a/../b /; do
+    add "$home" w2 --exists "$name"
+    refused "unknown field value" "${ADD[@]}"
+  done
+  if [ "$(id -u)" -ne 0 ]; then
+    mkdir "$home/shut"
+    chmod 000 "$home/shut"
+    add "$home" w2 --exists "$home/shut/x"
+    refused "no permission" "${ADD[@]}"
+    chmod 755 "$home/shut"
+  fi
+  assert_absent "$home/ran" "add ran a command"
+  pass "add and edit refuse to wait for what is there already"
+}
+
+test_100_files_with_long_paths_fit_with_a_hit_on_all() {
+  local home dir i=0 name
+  home=$(new_home file-many by-hand)
+  dir="$home/f"
+  mkdir "$dir"
+  local -a files=()
+  while [ "$i" -lt 100 ]; do
+    i=$((i + 1))
+    files+=("$dir/$(printf "%0$((199 - ${#dir}))d" "$i")")
+    printf '%s\n' "$i" > "${files[-1]}"
+  done
+  assert_equals 200 "${#files[0]}" "the paths are not of the longest form"
+  watch_files "$home" w1 "${files[@]}"
+  silent "$home" "nothing changed, but the check spoke"
+  for name in "${files[@]}"; do printf 'other\n' >> "$name"; done
+  check "$home"
+  assert_contains "$OUT" "was met: hit 1" "a change of all files was not recorded"
+  assert_equals '[5,95]' "$(get "$home" w1 '.hits[0] | [(.files | length), .more]')" "the hit counts otherwise"
+  silent "$home" "not every stored value moved"
+  i=0
+  while [ "$i" -lt 15 ]; do
+    i=$((i + 1))
+    for name in "${files[@]}"; do printf '%s\n' "$i" > "$name"; done
+    check "$home"
+    assert_contains "$OUT" "was met: hit $((i + 1))" "change $((i + 1)) of all files was not recorded"
+  done
+  pass "100 files with paths of 200 characters fit, and so do hits on all of them"
+}
+
+test_two_checks_at_once_tell_a_file_once() {
+  local home
+  home=$(new_home file-twice by-hand)
+  printf 'x\n' > "$home/a"
+  watch_files "$home" w1 "$home/a"
+  printf 'y\n' > "$home/a"
+  one_check() { FM_HOME="$home" PATH="$FAKEBIN:$PATH" "$WATCHES" check > "$home/$1.log" 2>&1; }
+  one_check left | one_check right
+  assert_equals 1 "$(get "$home" w1 '.hits | length')" "two checks at once recorded a change twice"
+  pass "two checks at once record a changed file once"
+}
+
+test_a_hit_on_a_file_can_name_a_pull_request() {
+  local home url i=0
+  home=$(new_home file-pr by-hand)
+  url="https://$REPO/pull/7"
+  forge_new
+  pull 7 open 9 0 README.md
+  printf 'x\n' > "$home/a"
+  sha256sum "$home/a" > "$home/sums"
+  add "$home" w1 --hash "$home/sums" --exists no-such-tool
+  ok "${ADD[@]}"
+  refused "names a pull request" "$home" hit w1 --trigger 1 --text x
+  refused "names a pull request" "$home" hit w1 --trigger 2 --text x
+  ok "$home" hit w1 --trigger 1 --text 'This changes the script' --pr "$url"
+  ok "$home" hit w1 --trigger 2 --text 'This installs the tool' --pr "https://$REPO/pull/8"
+  RUN=keeper refused "still matches" "$home" clear w1 --hit 1 --read --text x
+  keeper_ok "$home" clear w1 "$url" --head "$(sha 9)" --read --text x
+  assert_equals '[[1],true]' "$(get "$home" w1 '[.clears[0].k, (.hits[0].closed != null)]')" "the clear was recorded otherwise"
+  while [ "$i" -lt 12 ]; do
+    i=$((i + 1))
+    printf '%s\n' "$i" > "$home/a"
+    check "$home"
+    keeper_ok "$home" clear w1 --hit $((i + 2)) --read --text x
+  done
+  assert_equals "[[1,\"$url\"]]" "$(get "$home" w1 '[.hits[] | select(.closed != null and .pr != null) | [.n, .pr]]')" \
+    "the closed hit that names the pull request was dropped, so a new head would pass"
+  assert_equals 12 "$(get "$home" w1 '.hits | length')" "more closed hits were kept than the newest ten"
+  pass "a hit on a file or a command can name a pull request, which then needs a clear for each head"
+}
+
 test_skipped_homes_are_named_and_forge_calls_only_read() {
   local home
   home=$(new_home list)
@@ -1382,5 +1879,20 @@ else
     test_r4_a_note_that_cannot_be_used_silences_nothing \
     test_r4_time_that_runs_out_is_not_a_failure \
     test_each_run_starts_after_the_last_watch_it_finished \
+    test_s15_files_and_names_have_a_strict_form \
+    test_a_damaged_list_of_files_is_refused \
+    test_s8_files_that_cannot_be_compared_are_refused_at_once \
+    test_a_changed_file_is_told_once_and_a_second_change_again \
+    test_a_file_that_is_gone_or_replaced_is_a_hit \
+    test_the_approved_values_count_not_those_on_the_disk \
+    test_what_cannot_be_looked_at_is_told_and_is_no_hit \
+    test_a_file_without_an_end_is_not_read_to_the_end \
+    test_files_and_the_forge_do_not_use_up_each_others_time \
+    test_strange_names_are_data \
+    test_s15_a_command_that_appears_is_a_hit_and_is_never_run \
+    test_add_refuses_to_wait_for_what_is_there \
+    test_100_files_with_long_paths_fit_with_a_hit_on_all \
+    test_two_checks_at_once_tell_a_file_once \
+    test_a_hit_on_a_file_can_name_a_pull_request \
     test_skipped_homes_are_named_and_forge_calls_only_read
 fi

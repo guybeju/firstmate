@@ -323,7 +323,7 @@ test_a_record_that_cannot_be_used_refuses_every_merge() {
   spoiled "over 64 KiB" "too large"
   printf '{' > "$file"
   spoiled "not JSON" "not valid JSON"
-  watch "$SECURITY" w1 "$other_repo | .triggers[0].kind = \"hash\""
+  watch "$SECURITY" w1 "$other_repo | .triggers[0].kind = \"unknown\""
   spoiled "unknown kind" "unknown field value"
   watch "$SECURITY" w1 "$other_repo | .v = 2"
   spoiled "newer version" "written by a newer version"
@@ -479,6 +479,55 @@ test_s16_a_missing_or_closed_hit_does_not_let_through() {
   run_merge "$MATE"
   not_cleared "a closed hit without a clear" security/ci
   pass "S16: the merge decides from triggers and clears, never from a hit that is missing or closed"
+}
+
+# A record that watches files and commands of its own machine: a changed file, one
+# that cannot be read, a pipe that would hold whoever opens it, and a tool.
+watch_files() {  # <home> <id> [<jq edit>]
+  printf 'x\n' > "$CASE/changed"
+  printf 'x\n' > "$CASE/closed"
+  chmod 000 "$CASE/closed"
+  [ -p "$CASE/pipe" ] || mkfifo "$CASE/pipe"
+  watch "$1" "$2" '.triggers = [
+      {k: 1, kind: "hash", files: [("changed", "closed", "pipe", "gone") | {path: ("'"$CASE"'/" + .), seen: ("a" * 64)}]},
+      {k: 2, kind: "exists", name: "gh", there: false}, {k: 3, kind: "exists", name: "'"$CASE"'/changed", there: false}]
+    | '"${3:-.}"
+}
+
+test_a_watch_on_files_opens_nothing_and_refuses_nothing() {
+  local home start
+  make_case files
+  for home in "$SECURITY" "$MATE"; do
+    watch_files "$home" tools
+    start=$SECONDS
+    run_merge "$MATE"
+    merged "watch on files in $home"
+    asked_as_today "watch on files in $home"
+    [ $((SECONDS - start)) -lt 20 ] || fail "a pipe named in a record held the merge"
+    assert_not_contains "$ERR$(cat "$CASE/stdout")" "$CASE/changed" "a path of a record was printed"
+    assert_equals '["aaaaaaaa","aaaaaaaa","aaaaaaaa","aaaaaaaa"]' \
+      "$(jq -c '[.triggers[0].files[].seen[:8]]' "$home/data/watches/tools.json")" "the merge changed the record"
+  done
+  pass "S15: a merge opens no file that a record names, and such a watch by itself refuses nothing"
+}
+
+test_a_recorded_hit_of_a_watch_on_files_refuses() {
+  local k
+  for k in 1 2; do
+    make_case "files-hit-$k"
+    watch_files "$SECURITY" tools ".hits = [{n: 1, k: $k, at: \"now\", row: null, text: \"x\", pr: \$pr}]"
+    run_merge "$MATE"
+    not_cleared "recorded hit of trigger $k" security/tools "$k"
+    watch_files "$SECURITY" tools ".hits = [{n: 1, k: $k, at: \"now\", row: null, text: \"x\", pr: \$pr,
+      closed: {verdict: \"read\", by: \"x\", at: \"now\", text: \"x\"}}]"
+    run_merge "$MATE"
+    not_cleared "closed hit without a clear" security/tools "$k"
+    watch_files "$SECURITY" tools ".hits = [{n: 1, k: $k, at: \"now\", row: null, text: \"x\", pr: \$pr}]
+      | .clears = [clear(\$head; [$k])]"
+    run_merge "$MATE"
+    merged "cleared hit of trigger $k"
+  done
+  pass "a hit of a watch on files that names the pull request refuses it until it is cleared"
 }
 
 test_changes_that_no_watch_is_about_merge() {
@@ -899,6 +948,8 @@ else
     test_auto_merge_refuses_under_a_watch \
     test_a_named_pull_request_needs_a_clear \
     test_s16_a_missing_or_closed_hit_does_not_let_through \
+    test_a_watch_on_files_opens_nothing_and_refuses_nothing \
+    test_a_recorded_hit_of_a_watch_on_files_refuses \
     test_changes_that_no_watch_is_about_merge \
     test_a_machine_without_records_merges_as_today \
     test_a_clear_covers_one_pull_request_head_and_trigger \

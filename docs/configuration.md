@@ -1261,9 +1261,12 @@ Each home keeps its own as `data/watches/<id>.json`, and `bin/fm-watches.sh` is 
 `bin/fm-watches-lib.sh` owns the record's format, its limits, and how paths are compared.
 The [`standing-watches` skill](../.agents/skills/standing-watches/SKILL.md) says when to record one and what to do with a hit.
 
-A watch has one or more triggers: changed `paths` on a branch, the `head` of one pull request, or a condition that a `person` reports.
+A watch has one or more triggers: changed `paths` on a branch, the `head` of one pull request, a condition that a `person` reports, files of this machine by their SHA-256 (`hash`), or a command or path that is not there yet (`exists`).
 `bin/fm-watches.sh arm` writes `state/watches.check.sh` and binds it through the existing authenticated watcher-check mechanism, so no extra daemon or scheduler is installed; `disarm`, run by the session that keeps the home, removes it.
 The check compares new commits and open pull requests on github.com, only reads there, and records every match that was not cleared as an open hit.
+It also reads the files of `hash` triggers and looks for what `exists` triggers wait for, in the home that keeps the record only, and records a changed, missing, or replaced file and a thing that appeared as an open hit.
+It never runs what a record names and never shows the content of a file.
+A `hash` trigger starts from the approved values that `add` was given, so a file that differs from them already is a hit at the first check.
 It prints a line for a new hit at once, and at most once an hour for the same watch, trigger, and kind of failure when it could not look or left work for its next run.
 Silence therefore means that it looked and found nothing new, or that it said within the last hour that it could not look.
 
@@ -1271,6 +1274,7 @@ Silence therefore means that it looked and found nothing new, or that it said wi
 It compares the changed files itself, so a hit that the check has not written down yet makes no difference, and a new commit needs a new clear.
 When a home, a record, or the list of changed files cannot be read in full, it refuses every merge that could depend on it, and the way out is to repair what the message names.
 A home that has no watches about the repository or the pull request sees no difference.
+A `hash` or `exists` trigger refuses a merge only when the keeping home recorded a hit of it that names that pull request, and the merge never opens or looks up a path in a record.
 `--allow-watch <home>/<watch-id>` lets one watch through for one merge, only on the captain's own word that names that pull request and that watch, and leaves a line in the merging home's `data/watch-overrides.jsonl`.
 
 The optional local, gitignored file `config/watch-block-off` in the top home of this machine switches that refusal off for every home here, and each merge then prints that it is off; the check goes on as before.
@@ -1287,6 +1291,10 @@ What this does not do:
 - Nothing here stops a program that means to get past it: every home runs as the same user, and the refusals guard against mistakes.
 - The watches of a home on another machine are not seen here, and that home does not see these; `bin/fm-watches.sh list` names the remote homes it left out.
 - Only pull requests and branches on github.com can be watched so far.
+- A file is compared as the user who runs the check sees it, and a change that was undone before the next check is not seen.
+
+Record a `hash` or `exists` trigger only after every home on this machine runs a version that knows these two kinds.
+A home with older code cannot judge such a record, so it refuses every merge until it is updated or the record is retired.
 
 ## Startup memory budget (config/startup-memory-budget)
 
