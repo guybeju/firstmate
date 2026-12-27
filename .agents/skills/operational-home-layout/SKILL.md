@@ -72,6 +72,7 @@ config/wedge-defer-validating  optional presence flag opting this home into the 
 config/paused-wait-supersession  optional presence flag opting this home into the default-off wake that surfaces a declared `paused:` wait ahead of its recheck cadence once its run is parked at an unreported human-owed gate or terminal; LOCAL, gitignored, and not inherited; see docs/configuration.md "Superseded declared-wait wake"
 config/spawn-base-primary-checkout  optional presence flag opting this home into the default-off spawn base that starts a fresh local-only ship or scout from the primary checkout's default branch when it strictly contains origin's tip; LOCAL, gitignored, and not inherited; see docs/configuration.md "Spawn base from the primary checkout"
 config/cmux-socket-password  optional cmux control-socket password; LOCAL, gitignored; read fresh on every cmux CLI call and passed through without ever overriding an operator's own ambient CMUX_SOCKET_PASSWORD when absent (docs/cmux-backend.md "Setup")
+config/expected-checks  optional list of the checks that must have reported before a GitHub merge, one "<host>/<owner>/<repo> <check name>" a line, for every home on this machine; LOCAL, gitignored, and not inherited; read only in the top home by bin/fm-pr-merge.sh, whose header owns it
 config/watch-block-off  optional presence flag that switches off the merge refusal of the standing watches for every home on this machine; read only in the top home; LOCAL, gitignored, and not inherited; created only on the captain's word; see docs/configuration.md "Standing watches"
 config/wedge-alarm  optional away-mode wedge-alarm active-alert directives; LOCAL, gitignored; absent means auto (macOS Notification Center when available); see docs/wedge-alarm.md
 config/watched-tools.json  optional list of the tools this home depends on, read by the update check armed with bin/fm-tool-update-check.sh; LOCAL, gitignored, firstmate-maintained but human-editable, and NOT inherited by secondmate homes; see docs/configuration.md "Watched tool updates"
@@ -91,6 +92,7 @@ data/                personal fleet records; LOCAL, gitignored as a whole
   <id>/report.md     scout task deliverable, written by the crewmate; survives teardown
   <id>/status.log <id>/status.<N>.log <id>/children/<child>/...  optional teardown archives; see docs/architecture.md "Task status archives"
   watch-overrides.jsonl  one line for each merge that --allow-watch let past a standing watch in this home; written only by bin/fm-pr-merge.sh, whose header owns it
+  merges-without-task.jsonl  one line for each merge that --no-task allowed in this home; written only by bin/fm-pr-merge.sh, whose header owns it
   pipeline-spend.jsonl  optional per-task no-mistakes pipeline spend, written only when config/pipeline-spend is present; bin/fm-pipeline-spend.sh owns the schema
 projects/            cloned repos; gitignored; read-only except under hard rule 1's concrete captain-approved project operation exception
 state/               runtime records and signals; gitignored

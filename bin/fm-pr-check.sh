@@ -94,16 +94,6 @@ DEGRADED_WATCH_ENABLED=0
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
 
-pr_check_reported_url() {  # <status-file>
-  local line url
-  [ -f "$1" ] && [ ! -L "$1" ] || return 1
-  line=$(last_crew_status_line "$1")
-  [ "$(status_line_verb "$line")" = "done" ] || return 1
-  url=$(fm_dod_ready_note_url "$(status_line_note "$line")") || return 1
-  fm_pr_url_parse "$url" || return 1
-  printf '%s\n' "$FM_PR_URL"
-}
-
 pr_check_rotate() {  # <last-id>: start the lines on stdin just after the line for last-id, wrapping
   awk -v last="$1" '{ a[NR] = $0; split($0, f, " "); if (f[1] == last) s = NR } END { for (i = 0; i < NR; i++) print a[(i + s) % NR + 1] }'
 }
@@ -129,7 +119,7 @@ pr_check_scan() {
     fm_pr_task_id_valid "$id" || continue
     kind=$(sed -n 's/^kind=//p' "$meta" | tail -1)
     case "$kind" in secondmate|scout) continue ;; esac
-    url=$(pr_check_reported_url "$STATE/$id.status") || continue
+    url=$(fm_dod_reported_pr_url "$STATE/$id.status") || continue
     recorded=$(grep '^pr=' "$meta" | tail -1 | cut -d= -f2- || true)
     pr_check_pr_retired "$id" "$recorded" && continue
     replaces=
@@ -460,7 +450,7 @@ if [ "${FM_PR_CHECK_SCAN:-}" = 1 ]; then
     MERGE_NOTICE_LOCK_HELD=1
     pr_check_pr_retired "$ID" "$RECORDED_PR" && exit 0
     if [ "$RECORDED_PR" = "${FM_PR_CHECK_SCAN_REPLACES:-}" ]; then
-      reported=$(pr_check_reported_url "$STATE/$ID.status") || exit 0
+      reported=$(fm_dod_reported_pr_url "$STATE/$ID.status") || exit 0
       [ "$reported" = "$URL" ] || exit 0
     fi
   fi

@@ -161,4 +161,42 @@ err=$(FM_DATA_OVERRIDE="$DATA" "$PROJECT_MODE" --pr hand-direct 2>&1 >/dev/null)
 assert_contains "$err" "only a no-mistakes ship takes it" "the direct-PR refusal did not say why"
 pass "fm-project-mode: pr=manual refuses another mode, a bound forge, an empty value, and an unknown value, but leaves --forge answerable"
 
+# registered <name>: the exit code and everything that --registered printed.
+registered() {
+  local status=0
+  FM_DATA_OVERRIDE="${REGISTRY_DIR:-$DATA}" "$PROJECT_MODE" --registered "$@" 2>&1 || status=$?
+  echo "exit $status"
+}
+
+SPACED="$TMP_ROOT/spaced"
+mkdir -p "$SPACED"
+printf '%s\n' '# Projects' '' '- two words [direct-PR] - a name with a space - and a dash' '- bare' \
+  '- broken [local-only forge=gitlab] - a posture that is refused' '  - indented - no row' > "$SPACED/projects.md"
+
+for name in legacy flagged hand-empty glabbed; do
+  assert_equals "exit 0" "$(registered "$name")" "$name has a row"
+done
+for name in missing-project flag flagged-more; do
+  assert_equals "exit 1" "$(registered "$name")" "'$name' has no row"
+done
+REGISTRY_DIR=$SPACED
+assert_equals "exit 0" "$(registered "two words")" "a name with a space has a row"
+assert_equals "exit 1" "$(registered two)" "the first word of a name is another name"
+assert_equals "exit 0" "$(registered broken)" "a refused posture is still a row"
+assert_equals "two words
+bare
+broken
+exit 0" "$(registered)" "without a name, --registered lists the names"
+pass "fm-project-mode: --registered tells by its exit code whether a name has a row, and lists the names without one"
+
+REGISTRY_DIR="$TMP_ROOT/no-such-dir"
+for name in legacy ''; do
+  assert_equals "error: the project registry $TMP_ROOT/no-such-dir/projects.md is missing or cannot be read
+exit 2" "$(registered ${name:+"$name"})" "a missing registry is no answer"
+done
+REGISTRY_DIR="$TMP_ROOT/registry-is-a-folder"
+mkdir -p "$REGISTRY_DIR/projects.md"
+assert_contains "$(registered legacy)" "exit 2" "a registry that is a folder is no answer"
+pass "fm-project-mode: --registered exits 2 when the registry is missing or cannot be read"
+
 echo "# fm-project-mode.test.sh: all assertions passed"
