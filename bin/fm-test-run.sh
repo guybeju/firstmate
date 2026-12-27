@@ -894,6 +894,7 @@ tests/fm-polytoken-harness.test.sh 27598
 tests/fm-polytoken-signals-live-e2e.test.sh 150
 tests/fm-pr-check-security.test.sh 690969
 tests/fm-pr-health.test.sh 75254
+tests/fm-pr-merge-no-task.test.sh 91788
 tests/fm-pr-merge-top-home.test.sh 88934
 tests/fm-pr-merge-watches.test.sh 157792
 tests/fm-pr-reviewers.test.sh 343
