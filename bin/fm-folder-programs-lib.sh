@@ -35,7 +35,10 @@
 #   fm_fp_wait_empty <dir>...     0 once no program is left there
 #   fm_fp_refuse <first|late> <judge-status> <dir>...   the message, on stderr
 #   fm_fp_require_empty <dir>...  fm_fp_wait_empty, or the late message
-# This file sends no signal; bin/fm-teardown.sh does, on what fm_fp_judge allows.
+#   fm_fp_return_slot <task-id> <from-dir> <slot>   for a start that failed
+#   fm_fp_return_by_hand <from-dir> <slot>          the command, for a message
+# This file sends no signal itself; bin/fm-teardown.sh does, on what fm_fp_judge
+# allows. treehouse sends its own in fm_fp_return_slot, after the empty look.
 # FM_FP_* variables carry the state of one task; a nested cleanup declares them
 # local to keep its caller's.
 
@@ -435,6 +438,24 @@ fm_fp_require_empty() {  # <dir>...
   [ "$status" = 2 ] || fm_fp_read_connections
   fm_fp_refuse late "$status" "$@"
   return 1
+}
+
+# --- returning a slot outside the cleanup ---------------------------------------
+
+# For a slot whose start failed. A program there keeps the slot leased. What
+# treehouse says about a failed return is shown.
+fm_fp_return_slot() {  # <task-id> <from-dir> <slot>
+  local out
+  fm_fp_begin "$1" '' folder
+  fm_fp_require_empty "$3" || return 1
+  out=$( (cd "$2" && treehouse return --force "$3") 2>&1 ) && return 0
+  printf '%s\n' "$out" >&2
+  return 1
+}
+
+# The return for use by hand, in every message that names it.
+fm_fp_return_by_hand() {  # <from-dir> <slot>
+  printf "'treehouse return --force %s' from %s (it stops every program that runs in that folder, whoever started it: look first)" "$2" "$1"
 }
 
 # --- the recorded terminal process -------------------------------------------

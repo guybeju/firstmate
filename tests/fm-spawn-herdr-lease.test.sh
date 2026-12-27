@@ -231,6 +231,29 @@ test_abort_returns_a_clean_lease_once_the_pane_is_gone() {
   pass "an abort whose pane Herdr reports gone returns a clean lease"
 }
 
+test_abort_keeps_the_lease_while_a_program_runs_in_the_copy() {
+  local id=lease-program dir out status pid
+  dir=$(make_lease_case "$id" polytoken)
+  : > "$dir/fake/launch-send-fails"
+  : > "$dir/fake/session-lockable"
+  : > "$dir/keep"
+  ( cd "$dir/slot" && exec python3 "$ROOT/tests/folder-program-standin.py" "$dir/keep" ) &
+  while [ ! -s "$dir/keep.main.pid" ]; do sleep 0.05; done
+  pid=$(cat "$dir/keep.main.pid")
+  out=$(run_lease_spawn "$dir" "$id" --model zai/glm-5.3-flash --effort low)
+  status=$?
+  [ "$status" -ne 0 ] || fail "spawn succeeded although its launch was not delivered"$'\n'"$out"
+  assert_grep 'pane close' "$dir/fake/herdr-log" "the abort did not close its pane"$'\n'"$out"
+  [ ! -e "$dir/fake/returned" ] || fail "the abort returned a copy with a running program in it"
+  assert_contains "$out" "process $pid, " "the abort did not name the program that keeps the lease"
+  assert_contains "$out" "stays leased to $id" "the abort did not say that the lease stays"
+  assert_contains "$out" "it stops every program that runs in that folder" "the hint does not say what it does"
+  [ -n "$(ps -o pid= -p "$pid")" ] || fail "the abort stopped a program it did not start"
+  rm -f "$dir/keep"
+  wait
+  pass "an abort keeps the lease and names the program that runs in the copy"
+}
+
 test_abort_keeps_a_dirty_lease_once_the_pane_is_gone() {
   local id=lease-pane-gone-dirty
   abort_polytoken_spawn "$id" dirty session-lockable
@@ -298,6 +321,7 @@ test_failed_lease_refuses_without_a_record
 test_aborted_spawn_names_the_lease_it_keeps
 test_rolled_back_spawn_after_launch_names_the_lease_it_keeps
 test_abort_returns_a_clean_lease_once_the_pane_is_gone
+test_abort_keeps_the_lease_while_a_program_runs_in_the_copy
 test_abort_keeps_a_dirty_lease_once_the_pane_is_gone
 test_abort_keeps_the_lease_while_the_pane_is_present
 

@@ -998,6 +998,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-remote-herdr-identity-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-folder-programs-lib.sh
+. "$SCRIPT_DIR/fm-folder-programs-lib.sh"
 # shellcheck source=bin/fm-project-capacity-lib.sh
 . "$SCRIPT_DIR/fm-project-capacity-lib.sh"
 # shellcheck source=bin/fm-worker-account-lib.sh
@@ -1885,7 +1887,7 @@ spawn_abort_cleanup() {
     T3CODE_HOME_ENV=0
     if [ "$T3CODE_LEASED" = 1 ]; then
       T3CODE_LEASED=0
-      echo "warning: the T3 thread launch for $ID did not report an outcome; the leased worktree $WT stays leased until any thread T3 bound to it is found in T3 Code and archived, then run 'treehouse return --force $WT' from $PROJ_ABS" >&2
+      echo "warning: the T3 thread launch for $ID did not report an outcome; the leased worktree $WT stays leased until any thread T3 bound to it is found in T3 Code and archived, then run $(fm_fp_return_by_hand "$PROJ_ABS" "$WT")" >&2
     else
       echo "warning: the T3 thread launch for $ID did not report an outcome; find and archive any thread it left in T3 Code, then remove the $PROJ_ABS/config/t3code-token link this spawn added, before reusing its home" >&2
     fi
@@ -1897,7 +1899,7 @@ spawn_abort_cleanup() {
         T3CODE_LEASED=0
         local t3_env_files="$WT/.claude/settings.local.json"
         [ "$T3CODE_CLAUDE_CHANNEL_WRITTEN" != 1 ] || t3_env_files="$t3_env_files and $WT/CLAUDE.local.md"
-        echo "warning: could not stop and archive T3 thread $T for $ID, so the leased worktree $WT stays leased; archive the thread in T3 Code, undo the T3 environment this spawn wrote with '$SCRIPT_DIR/fm-t3code-codex-env.sh cleanup $WT' and by removing $t3_env_files, then run 'treehouse return --force $WT' from $PROJ_ABS" >&2
+        echo "warning: could not stop and archive T3 thread $T for $ID, so the leased worktree $WT stays leased; archive the thread in T3 Code, undo the T3 environment this spawn wrote with '$SCRIPT_DIR/fm-t3code-codex-env.sh cleanup $WT' and by removing $t3_env_files, then run $(fm_fp_return_by_hand "$PROJ_ABS" "$WT")" >&2
       else
         echo "warning: could not stop and archive T3 thread $T for $ID; archive it in T3 Code, then remove the T3 environment this spawn wrote into $PROJ_ABS: run '$SCRIPT_DIR/fm-t3code-codex-env.sh cleanup $PROJ_ABS', remove the keys FM_T3CODE_ENV_KEYS lists, and FM_T3CODE_ENV_KEYS itself, from its .claude/settings.local.json, and remove its config/t3code-token link" >&2
       fi
@@ -1917,10 +1919,10 @@ spawn_abort_cleanup() {
     if ! "$SCRIPT_DIR/fm-t3code-codex-env.sh" cleanup "$WT" \
       || [ -e "$WT/.claude/settings.local.json" ] \
       || { [ "$T3CODE_CLAUDE_CHANNEL_WRITTEN" = 1 ] && [ -e "$WT/CLAUDE.local.md" ]; }; then
-      echo "warning: could not remove the T3 environment files this spawn wrote into $WT for $ID, so it stays leased; remove them, then run 'treehouse return --force $WT' from $PROJ_ABS" >&2
+      echo "warning: could not remove the T3 environment files this spawn wrote into $WT for $ID, so it stays leased; remove them, then run $(fm_fp_return_by_hand "$PROJ_ABS" "$WT")" >&2
     else
-      (cd "$PROJ_ABS" && treehouse return --force "$WT") >/dev/null 2>&1 \
-        || echo "warning: could not return the leased worktree $WT for $ID; run 'treehouse return --force $WT' from $PROJ_ABS" >&2
+      fm_fp_return_slot "$ID" "$PROJ_ABS" "$WT" \
+        || echo "warning: the leased worktree $WT stays leased to $ID, for the reason above; once that is settled and the copy inspected, run $(fm_fp_return_by_hand "$PROJ_ABS" "$WT")" >&2
     fi
   fi
   if [ "$SPAWN_TASK_LOCK_HELD" = 1 ]; then
@@ -1999,10 +2001,10 @@ spawn_abort_cleanup() {
     if [ "$SPAWN_ENDPOINT_CLOSED" = 1 ] && fm_backend_herdr_endpoint_confirmed_gone "${T:-}" &&
       herdr_slot_status=$(git -C "$WT" status --porcelain --untracked-files=all 2>/dev/null) &&
       [ -z "$herdr_slot_status" ] &&
-      (cd "$PROJ_ABS" && treehouse return --force "$WT") >/dev/null 2>&1; then
+      fm_fp_return_slot "$ID" "$PROJ_ABS" "$WT"; then
       :
     else
-      echo "warning: the worktree $WT stays leased to $ID after the failed spawn; once inspected, run 'treehouse return --force $WT' from $PROJ_ABS" >&2
+      echo "warning: the worktree $WT stays leased to $ID after the failed spawn; once inspected, run $(fm_fp_return_by_hand "$PROJ_ABS" "$WT")" >&2
     fi
   fi
   # A spawn that aborts after claiming its slot but before its record survives
@@ -5543,12 +5545,12 @@ EOF
         exit 1
       }
       [ -n "$WT" ] || { echo "error: treehouse get --lease did not report a worktree for $ID" >&2; exit 1; }
-      validate_spawn_worktree "treehouse get --lease" "$WT (leased to $ID; once inspected, release it with 'treehouse return --force $WT' from $PROJ_ABS)"
+      validate_spawn_worktree "treehouse get --lease" "$WT (leased to $ID; once inspected, release it with $(fm_fp_return_by_hand "$PROJ_ABS" "$WT"))"
       T3CODE_LEASED=1
       freshen_spawn_worktree_base "$WT" "$BASE_BRANCH" "$PROJ_ABS" "$MODE" || {
         if [ "$?" -eq 2 ]; then
           T3CODE_LEASED=0
-          echo "error: $WT stays leased to $ID; once inspected, release it with 'treehouse return --force $WT' from $PROJ_ABS" >&2
+          echo "error: $WT stays leased to $ID; once inspected, release it with $(fm_fp_return_by_hand "$PROJ_ABS" "$WT")" >&2
         fi
         exit 1
       }
@@ -5661,7 +5663,7 @@ spawn_lease_herdr_slot() {
   }
   [ -n "$WT" ] || { echo "error: treehouse get --lease did not report a worktree for $ID" >&2; exit 1; }
   HERDR_LEASED=1
-  validate_spawn_worktree "treehouse get --lease" "$WT (leased to $ID; once inspected, release it with 'treehouse return --force $WT' from $PROJ_ABS)"
+  validate_spawn_worktree "treehouse get --lease" "$WT (leased to $ID; once inspected, release it with $(fm_fp_return_by_hand "$PROJ_ABS" "$WT"))"
 }
 
 # Enter the exact copy recorded for this task immediately before trust setup and
@@ -8124,6 +8126,15 @@ else
   fi
   LAUNCH_FILE="$LAUNCH_DIR/launch.$SPAWN_GEN.sh"
   LAUNCH_STAGE="$LAUNCH_DIR/.launch.$SPAWN_GEN.tmp"
+  # Herdr and tmux name their shell themselves; for every other terminal the
+  # launch line records it, before the worker starts (bin/fm-terminal-process.sh).
+  case "$BACKEND" in
+    herdr | tmux) ;;
+    *)
+      LAUNCH="$(shell_quote "$FM_ROOT/bin/fm-terminal-process.sh") $(shell_quote "$STATE_REAL") $(shell_quote "$ID") || true
+$LAUNCH"
+      ;;
+  esac
   if [ "$ORCA_LAUNCH_ENV_ENABLED" = 1 ]; then
     # The sourcing shell already holds the open file; unlink the credentials
     # before launching the worker, including on a later command failure.
