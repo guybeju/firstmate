@@ -30,9 +30,9 @@
 #
 # Reads: working directories from lsof and, where /proc exists, from /proc too,
 # because lsof escapes non-ASCII folder names; without lsof /proc alone is
-# enough, and with neither the look fails. Display and TCP from ss on Linux; on
-# macOS the display sign is a program path inside an .app folder and TCP comes
-# from lsof (from documentation, not tried).
+# enough, and with neither the look fails. Display and TCP on Linux from ss and
+# the process's own descriptors; on macOS the display sign is a program path
+# inside an .app folder and TCP comes from lsof (from documentation, not tried).
 #
 # Use:
 #   fm_fp_begin <task-id> <spawn_gen> <terminal|folder>
@@ -299,38 +299,26 @@ fm_fp_scan() {  # <dir>...
 
 # --- signs 3 and 4 -----------------------------------------------------------
 
-# Pids that own the client end of a connection to an X11 or Wayland socket.
-fm_fp_display_pids() {
+# On Linux both lists hold socket numbers, and a process is matched by its own
+# descriptors. The process names that ss can print are never read: a name may
+# hold a line break and split its row.
+
+# The client end of every connection to an X11 or Wayland socket.
+fm_fp_display_sockets() {
   local table
-  table=$(ss -xpH 2>/dev/null) || return 1
-  awk '
-    { row[NR] = $0; inode[NR] = $6 }
-    $5 ~ /(\.X11-unix\/X|\/wayland-)[0-9]+$/ { client[$8] = 1 }
-    END {
-      for (i = 1; i <= NR; i++) {
-        if (!(inode[i] in client)) continue
-        rest = row[i]
-        while (match(rest, /,pid=[0-9]+,/)) {
-          print substr(rest, RSTART + 5, RLENGTH - 6)
-          rest = substr(rest, RSTART + RLENGTH)
-        }
-      }
-    }' <<< "$table"
+  table=$(ss -xH 2>/dev/null) || return 1
+  awk '$5 ~ /(\.X11-unix\/X|\/wayland-)[0-9]+$/ && $8 > 0 { print $8 }' <<< "$table"
 }
 
+fm_fp_listen_sockets() {
+  local table
+  table=$(ss -ltneH 2>/dev/null) || return 1
+  awk '{ for (i = 6; i <= NF; i++) if ($i ~ /^ino:[0-9]+$/) print substr($i, 5) }' <<< "$table"
+}
+
+# Pids. lsof exits 1 both for "no listener" and for an error; only the latter talks.
 fm_fp_listen_pids() {
   local out
-  if [ "$FM_FP_OS" = Linux ]; then
-    out=$(ss -ltnpH 2>/dev/null) || return 1
-    awk '{
-      while (match($0, /,pid=[0-9]+,/)) {
-        print substr($0, RSTART + 5, RLENGTH - 6)
-        $0 = substr($0, RSTART + RLENGTH)
-      }
-    }' <<< "$out"
-    return 0
-  fi
-  # lsof exits 1 both for "no listener" and for an error; only the latter talks.
   out=$(lsof -w -nP -iTCP -sTCP:LISTEN -Fp 2>&1) || [ -z "$out" ] || return 1
   sed -n 's/^p\([0-9][0-9]*\)$/\1/p' <<< "$out"
 }
@@ -339,26 +327,44 @@ fm_fp_listen_pids() {
 fm_fp_read_connections() {
   FM_FP_OS=$(uname -s)
   FM_FP_CONNECTIONS_READ=0
-  FM_FP_DISPLAY_PIDS=
-  FM_FP_LISTEN_PIDS=
+  FM_FP_DISPLAYS=
+  FM_FP_LISTENERS=
   if [ "$FM_FP_OS" = Linux ]; then
-    FM_FP_DISPLAY_PIDS=$(fm_fp_display_pids) || return 0
+    FM_FP_DISPLAYS=$(fm_fp_display_sockets) || return 0
+    FM_FP_LISTENERS=$(fm_fp_listen_sockets) || return 0
+  else
+    FM_FP_LISTENERS=$(fm_fp_listen_pids) || return 0
   fi
-  FM_FP_LISTEN_PIDS=$(fm_fp_listen_pids) || return 0
   FM_FP_CONNECTIONS_READ=1
 }
 
-# ss and lsof leave out a process whose descriptors they may not read.
-fm_fp_connections_visible() {  # <pid>
-  [ "$FM_FP_CONNECTIONS_READ" = 1 ] || return 1
-  [ "$FM_FP_OS" != Linux ] || ls "/proc/$1/fd" >/dev/null 2>&1
+# The socket numbers a process holds. A descriptor that is closed meanwhile is
+# left out; one that may not be read fails the look.
+fm_fp_sockets() {  # <pid>
+  perl -e '
+    my $dir = "/proc/$ARGV[0]/fd";
+    opendir(my $all, $dir) or exit 1;
+    for my $fd (grep { /^[0-9]+$/ } readdir $all) {
+      my $target = readlink("$dir/$fd");
+      if (!defined $target) { next if $!{ENOENT}; exit 1; }
+      print "$1\n" if $target =~ /\Asocket:\[([0-9]+)\]\z/;
+    }' "$1" 2>/dev/null
+}
+
+fm_fp_holds_one_of() {  # <socket-list> <pid>; 0 yes, 1 no, 2 unreadable
+  local sockets socket
+  sockets=$(fm_fp_sockets "$2") || return 2
+  for socket in $sockets; do
+    ! fm_fp_list_has "$1" "$socket" || return 0
+  done
+  return 1
 }
 
 fm_fp_on_display() {  # <pid>; 0 yes, 1 no, 2 unreadable
   local program
-  fm_fp_connections_visible "$1" || return 2
+  [ "$FM_FP_CONNECTIONS_READ" = 1 ] || return 2
   if [ "$FM_FP_OS" = Linux ]; then
-    fm_fp_list_has "$FM_FP_DISPLAY_PIDS" "$1"
+    fm_fp_holds_one_of "$FM_FP_DISPLAYS" "$1"
     return
   fi
   program=$(ps -p "$1" -o comm= 2>/dev/null) || return 2
@@ -366,10 +372,18 @@ fm_fp_on_display() {  # <pid>; 0 yes, 1 no, 2 unreadable
   return 1
 }
 
+fm_fp_listens() {  # <pid>; 0 yes, 1 no, 2 unreadable
+  [ "$FM_FP_CONNECTIONS_READ" = 1 ] || return 2
+  if [ "$FM_FP_OS" = Linux ]; then
+    fm_fp_holds_one_of "$FM_FP_LISTENERS" "$1"
+  else
+    fm_fp_list_has "$FM_FP_LISTENERS" "$1"
+  fi
+}
+
 fm_fp_is_detached_server() {  # <pid>; 0 yes, 1 no, 2 unreadable
   local terminal=0 stat
-  fm_fp_connections_visible "$1" || return 2
-  fm_fp_list_has "$FM_FP_LISTEN_PIDS" "$1" || return 1
+  fm_fp_listens "$1" || return
   fm_fp_has_terminal "$1" || terminal=$?
   case "$terminal" in 0) return 1 ;; 2) return 2 ;; esac
   stat=$(ps -p "$1" -o stat= 2>/dev/null) || return 2

@@ -249,6 +249,31 @@ test_a_program_on_a_display_is_refused() {
   pass "a program of the task is refused from the moment it connects to a display"
 }
 
+test_a_line_break_in_a_name_hides_no_connection() {
+  local name
+  new_case split-names
+  ln -s "$(command -v python3)" "$CASE/"$'x\ny'
+  # shellcheck disable=SC2016
+  in_terminal 'odd="${K%/*}/x
+y"
+    "$odd" "$S" "$K" --name browser --display "${K%/*}/.X11-unix/X77" &
+    setsid "$odd" "$S" "$K" --name server --listen &'
+  fm_fp_set_root "$SHELL_PID" || fail "split-names: the terminal's shell was refused"
+  for name in browser server; do
+    started "$name"
+    [ ! -r "/proc/$PID/comm" ] || assert_equals "$(grep -c '' "/proc/$PID/comm")" 2 \
+      "split-names: the fixture's name has no line break"
+    judge
+    expect_code 1 "$VERDICT" "split-names: $name was cleared"
+    case "$name" in
+      browser) assert_contains "$FM_FP_FOREIGN" "$PID connected to a display" "split-names: the display" ;;
+      server) assert_contains "$FM_FP_FOREIGN" "$PID a server that was detached on purpose" "split-names: the server" ;;
+    esac
+  done
+  end_case
+  pass "a line break in a program's name hides neither its display nor its server"
+}
+
 test_a_detached_server_is_refused_and_a_background_server_is_not() {
   new_case servers
   # shellcheck disable=SC2016
@@ -572,6 +597,7 @@ else
     test_a_folder_with_other_letters_is_seen \
     test_another_folder_is_not_looked_at \
     test_a_program_on_a_display_is_refused \
+    test_a_line_break_in_a_name_hides_no_connection \
     test_a_detached_server_is_refused_and_a_background_server_is_not \
     test_the_folder_policy_asks_only_for_the_display \
     test_an_unreadable_sign_refuses_only_for_a_program_in_the_folder \
