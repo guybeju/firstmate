@@ -129,6 +129,8 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-timing-lib.sh`       | Single owner of the deferred network stage's per-step elapsed-time records, inert unless a run asks for them |
 | `fm-supervision-lib.sh`  | Shared in-flight-work-without-fresh-watcher-beacon predicate                         |
 | `fm-ff-lib.sh`           | Shared guarded fast-forward/reconcile helper for origin pulls and secondmate syncs, with durable divergence markers |
+| [`fm-folder-programs-lib.sh`](../bin/fm-folder-programs-lib.sh) | Own which programs in a task's folder a cleanup may stop, and the check before a worktree is returned |
+| `fm-terminal-process.sh` | Record the shell that runs a task's launch line, for terminals that cannot name it |
 | `fm-lock-lib.sh`         | Shared "is this git lock provably abandoned?" proof used by teardown and fleet-sync   |
 | `fm-config-inherit-lib.sh` | Shared primary-to-secondmate inherited local-material propagation and config-reread delivery |
 | `fm-tasks-axi.sh`        | Run `tasks-axi` against this home's backlog from any working directory               |
