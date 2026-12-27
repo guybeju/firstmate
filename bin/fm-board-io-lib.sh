@@ -29,7 +29,10 @@
 # the remote checkout has no reader, or
 # the reader found the Firstmate it runs on missing a capability it needs (the
 # reader's own exit 4 and line, passed on unchanged; for a remote home its own
-# code root's); 2 an unknown home; any other code is the reader's own failure.
+# code root's, and only that line); 2 an unknown home; any other code is the
+# reader's own failure, or for a remote home fm-on.sh's. A failed remote read
+# keeps its code, and stderr is one fixed sentence in place of the raw text
+# (fmb_remote_read_failed).
 #
 # topics <home> <task-id>... prints {"topics": {"<task-id>": "<tag file>"}}, the
 # tag files the full report's topics would carry for those tasks, read from
@@ -51,6 +54,9 @@
 #                    (remote); then the note tb-<id>-note
 #   tag              fm-board.sh tag, --in-home <id> tag, or fm-on.sh <id> fm-board.sh tag
 #                    after fm-dispatch-plan.sh queues-push --to <id> (remote; its result is ignored)
+# A write to a remote home that is not confirmed there (fm-on.sh's 255 with no
+# verdict line, fm-send.sh's 3) is a retry whose error is one fixed sentence in
+# place of the raw text (fmb_remote_unconfirmed).
 # A repeat of the same id is safe for every kind but direct: notes are keyed
 # by request id, an identical answer is answered "closed:" again, and a tag
 # already in place is rewritten to the same topic.
@@ -673,6 +679,26 @@ fmb_machines_block() {
       note: "還沒讀過各機器的資源；第一次讀取已經開始，稍後就會出現。"}'
 }
 
+# fmb_remote_read_failed <exit-code> <stderr-file>: end a feed whose fm-on.sh
+# failed, with one line on stderr. The board shows that line on its page, and
+# ssh's own text can hold a login and a host name, so none of it is passed on.
+# On exit 4 the reader prints its line last, after anything ssh or the login
+# shell over there wrote.
+fmb_remote_read_failed() {
+  local code=$1 err=$2 line=""
+  if grep -qF -e "${FMB_NOT_ON_FORK[0]}" -e "${FMB_NOT_ON_FORK[1]}" "$err"; then
+    code=4
+    line=$FMB_NOT_ON_FORK_LINE
+  elif [ "$code" -eq 4 ]; then
+    line=$(LC_ALL=C awk '/[^[:space:]]/ { last = $0 } END { print last }' "$err")
+  fi
+  rm -f "$err"
+  [ -n "$line" ] ||
+    line="讀取這個遠端的 home 失敗（exit ${code}）；通常下一次會恢復，一直這樣請告訴 firstmate。"
+  printf '%s\n' "$line" >&2
+  exit "$code"
+}
+
 cmd_feed() {
   local home=${1:-} offset=${2:-} sha=${3:-} remote out err rc=0
   local -a closed=()
@@ -699,16 +725,7 @@ cmd_feed() {
   else
     err=$(mktemp "${TMPDIR:-/tmp}/fm-board-feed.XXXXXX")
     out=$("$SCRIPT_DIR/fm-on.sh" "$home" fm-topic-board-read.sh ${closed[@]+"${closed[@]}"} "$offset" "$sha" 2>"$err") || rc=$?
-    if [ "$rc" -ne 0 ]; then
-      if grep -qF -e "${FMB_NOT_ON_FORK[0]}" -e "${FMB_NOT_ON_FORK[1]}" "$err"; then
-        rm -f "$err"
-        printf '%s\n' "$FMB_NOT_ON_FORK_LINE" >&2
-        exit 4
-      fi
-      cat "$err" >&2
-      rm -f "$err"
-      exit "$rc"
-    fi
+    [ "$rc" -eq 0 ] || fmb_remote_read_failed "$rc" "$err"
     rm -f "$err"
   fi
   printf '%s\n' "$out" | fmb_agents_save "$home" || true
@@ -766,6 +783,14 @@ fmb_error_text() {
   [ -n "${text//[[:space:]]/}" ] || text=$FMB_OUT
   [ -n "${text//[[:space:]]/}" ] || text="exit $FMB_CODE"
   printf '%s' "${text:0:$FMB_ERROR_MAX}"
+}
+
+# fmb_remote_unconfirmed: the outcome of a last run that did not confirm its
+# write in a remote home. The board shows the error on its page, and ssh's own
+# text can hold a login and a host name, so none of it is passed on. The
+# sentence stays on the card after the last retry, so it promises no other.
+fmb_remote_unconfirmed() {
+  fmb_outcome retry "連不到這個遠端的 home，沒有確認送達（exit ${FMB_CODE}）；一直這樣請告訴 firstmate。"
 }
 
 # fmb_field <record> <jq path>: one string field of the record, "" when absent.
@@ -830,7 +855,7 @@ fmb_deliver_direct() {
     fmb_outcome delivered
   elif [ "$FMB_CODE" -eq 3 ] && [ "$remote" = 1 ]; then
     # fm-send.sh retried once and the remote delivery is still unconfirmed.
-    fmb_outcome retry "$(fmb_error_text)"
+    fmb_remote_unconfirmed
   else
     fmb_outcome failed "$(fmb_error_text)"
   fi
@@ -857,7 +882,7 @@ fmb_answer_verdict() {
     ?*) fmb_outcome failed "$verdict" ;;
     *)
       if [ "$remote" = 1 ] && [ "$FMB_CODE" -eq 255 ]; then
-        fmb_outcome retry "$(fmb_error_text)"
+        fmb_remote_unconfirmed
       else
         fmb_outcome failed "$(fmb_error_text)"
       fi
@@ -953,7 +978,7 @@ fmb_deliver_tag() {
   if [ "$FMB_CODE" -eq 0 ]; then
     fmb_outcome delivered
   elif [ "$remote" = 1 ] && [ "$FMB_CODE" -eq 255 ]; then
-    fmb_outcome retry "$(fmb_error_text)"
+    fmb_remote_unconfirmed
   else
     fmb_outcome failed "$(fmb_error_text)"
   fi
