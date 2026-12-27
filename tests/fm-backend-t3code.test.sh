@@ -1894,7 +1894,7 @@ test_spawn_refuses_raw_launch_command() {
 }
 
 test_spawn_abort_keeps_the_lease_while_a_program_runs_in_the_slot() {
-  local id out rc pid
+  local id out rc pid child
   id=$(t3_uid t3abortprogram)
   t3_case spawn-abort-program
   t3_worker_setup "$id"
@@ -1902,6 +1902,7 @@ test_spawn_abort_keeps_the_lease_while_a_program_runs_in_the_slot() {
   printf '.claude\n' >> "$(git -C "$WORKER_WT" rev-parse --git-path info/exclude)"
   : > "$CASE_DIR/keep"
   ( cd "$WORKER_WT" && exec python3 "$ROOT/tests/folder-program-standin.py" "$CASE_DIR/keep" ) &
+  child=$!
   while [ ! -s "$CASE_DIR/keep.main.pid" ]; do sleep 0.05; done
   pid=$(cat "$CASE_DIR/keep.main.pid")
   out=$(t3_worker_spawn "$id" claude --model claude-sonnet-5); rc=$?
@@ -1913,7 +1914,8 @@ test_spawn_abort_keeps_the_lease_while_a_program_runs_in_the_slot() {
   assert_contains "$out" "stays leased to $id" "the abort must say that the lease stays"
   [ -n "$(ps -o pid= -p "$pid")" ] || fail "the abort stopped a program it did not start"
   rm -f "$CASE_DIR/keep"
-  wait
+  # Not every child: the fake T3 server is one too, and it stays.
+  wait "$child"
   pass "fm-spawn.sh --backend t3code: an abort keeps the lease while a program runs in the slot"
 }
 

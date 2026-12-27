@@ -4228,6 +4228,10 @@ case "${1:-} ${2:-}" in
     fi
     printf '%s\n' '{"result":{"pane":{"pane_id":"w1:p2","tab_id":"w1:t2","workspace_id":"w1"}}}'
     ;;
+  "pane process-info")
+    [ -n "${FM_FAKE_HERDR_SHELL_PID:-}" ] || exit 1
+    printf '{"result":{"type":"pane_process_info","process_info":{"pane_id":"w1:p2","shell_pid":%s}}}\n' "$FM_FAKE_HERDR_SHELL_PID"
+    ;;
   "tab get")
     printf '%s\n' '{"result":{"tab":{"tab_id":"w2:t2","workspace_id":"w2"}}}'
     ;;
@@ -4347,44 +4351,43 @@ SH
 }
 
 test_herdr_projection_teardown_refused_close_preserves_task_and_copy() {
-  local case_dir log closed restored wt process_pid rc=0 process_survived=0
-  case_dir=$(make_case herdr-projection-refused-close)
-  write_meta "$case_dir" local-only ship
-  configure_herdr_projection_teardown_case "$case_dir"
-  printf 'running\n' > "$case_dir/state/task-x1.status"
-  wt="$case_dir/wt"
-  log="$case_dir/herdr.log"; closed="$case_dir/closed"; restored="$case_dir/restored"; : > "$log"
-  cat > "$case_dir/fakebin/treehouse" <<'SH'
+  local log
+  CASE=$(make_case herdr-projection-refused-close)
+  write_meta "$CASE" local-only ship
+  configure_herdr_projection_teardown_case "$CASE"
+  printf 'running\n' > "$CASE/state/task-x1.status"
+  log="$CASE/herdr.log"
+  : > "$log"
+  : > "$CASE/keep"
+  cat > "$CASE/fakebin/treehouse" <<'SH'
 #!/usr/bin/env bash
 printf 'treehouse %s\n' "$*" >> "${FM_FAKE_HERDR_LOG:?}"
 exit 0
 SH
-  chmod +x "$case_dir/fakebin/treehouse"
+  chmod +x "$CASE/fakebin/treehouse"
 
-  perl -e 'chdir $ARGV[0] or die $!; exec "sleep", "300" or die $!' "$wt" &
-  process_pid=$!
-  sleep 0.1
-  FM_FAKE_HERDR_LOG="$log" FM_FAKE_HERDR_CLOSED="$closed" FM_FAKE_HERDR_RESTORED="$restored" \
-    FM_FAKE_HERDR_CLOSE_FAIL=1 \
-    run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-  kill -0 "$process_pid" 2>/dev/null && process_survived=1
-  kill "$process_pid" 2>/dev/null || true
-  wait "$process_pid" 2>/dev/null || true
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  start_task_terminal 'cd "$C/wt"; run --name own &'
+  wait_program own
+  FM_FAKE_HERDR_LOG="$log" FM_FAKE_HERDR_CLOSED="$CASE/closed" FM_FAKE_HERDR_RESTORED="$CASE/restored" \
+    FM_FAKE_HERDR_CLOSE_FAIL=1 FM_FAKE_HERDR_SHELL_PID="$(cat "$CASE/shell.pid")" \
+    run_programs_teardown --force
 
-  expect_code 1 "$rc" "herdr-projection-refused-close: teardown should fail after the exact pane remains present"
-  [ "$process_survived" = 1 ] \
-    || fail "herdr-projection-refused-close: teardown reaped the pane shell in the task copy after the close was refused"
+  expect_code 1 "$RC" "herdr-projection-refused-close: teardown should fail after the exact pane remains present"
+  program_lives own \
+    || fail "herdr-projection-refused-close: teardown reaped a program in the task copy after the close was refused"
   assert_not_contains "$(cat "$log")" "treehouse return" \
     "herdr-projection-refused-close: teardown returned the task copy after the close was refused"
-  assert_present "$case_dir/state/task-x1.meta" \
+  assert_present "$CASE/state/task-x1.meta" \
     "herdr-projection-refused-close: refusal erased the task metadata"
-  assert_present "$case_dir/state/task-x1.status" \
+  assert_present "$CASE/state/task-x1.status" \
     "herdr-projection-refused-close: refusal erased the task status"
-  assert_present "$case_dir/state/task-x1.herdr-presentation" \
+  assert_present "$CASE/state/task-x1.herdr-presentation" \
     "herdr-projection-refused-close: refusal erased the presentation journal"
-  assert_grep "not confirmed gone" "$case_dir/stderr" \
+  assert_grep "not confirmed gone" "$CASE/stderr" \
     "herdr-projection-refused-close: refusal did not explain why teardown stopped"
-  pass "herdr projection teardown retains the task, pane shell, and leased copy after a refused close"
+  end_programs
+  pass "herdr projection teardown retains the task, its program, and leased copy after a refused close"
 }
 
 # A task's per-task watcher markers (.seen-<id>_status, .seen-<id>_turn-ended,
@@ -5298,38 +5301,29 @@ test_not_found_status_after_abort_confirms_completion() {
 }
 
 test_parked_own_run_refuses_when_abort_is_unconfirmed() {
-  local case_dir rc head pid
-  case_dir=$(make_case parked-run-abort-unconfirmed)
-  write_meta "$case_dir" no-mistakes ship
-  land_shippable_commit "$case_dir"
-  head=$(git -C "$case_dir/wt" rev-parse HEAD)
-  ( cd "$case_dir/wt" && exec sleep 300 ) &
-  pid=$!
-  disown
+  local head
+  make_programs_case parked-run-abort-unconfirmed
+  head=$(git -C "$CASE/wt" rev-parse HEAD)
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  start_task_terminal 'cd "$C/wt"; run --name own &'
+  wait_program own
 
-  cat > "$case_dir/fakebin/treehouse" <<EOF
-#!/usr/bin/env bash
-printf 'return\n' >> "$case_dir/treehouse.log"
-EOF
-  chmod +x "$case_dir/fakebin/treehouse"
-
-  rc=0
   FM_FAKE_AXI_STATUS="$(parked_axi_status_toon fm/task-x1 "$head")" \
-  FM_FAKE_NM_ABORT_LOG="$case_dir/nm-abort.log" \
+  FM_FAKE_NM_ABORT_LOG="$CASE/nm-abort.log" \
   FM_FAKE_NM_ABORT_NOOP=1 \
-    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+    run_programs_teardown
 
-  expect_code 1 "$rc" "parked-run-abort-unconfirmed: teardown should refuse"
-  assert_grep "REFUSED: no-mistakes run for task-x1 is still parked after axi abort" "$case_dir/stderr" \
+  expect_code 1 "$RC" "parked-run-abort-unconfirmed: teardown should refuse"
+  assert_grep "REFUSED: no-mistakes run for task-x1 is still parked after axi abort" "$CASE/stderr" \
     "parked-run-abort-unconfirmed: teardown did not explain the parked-run refusal"
-  assert_present "$case_dir/wt" \
+  assert_present "$CASE/wt" \
     "parked-run-abort-unconfirmed: teardown removed the worktree after refusing"
-  assert_present "$case_dir/state/task-x1.meta" \
+  assert_present "$CASE/state/task-x1.meta" \
     "parked-run-abort-unconfirmed: teardown removed task metadata after refusing"
-  assert_absent "$case_dir/treehouse.log" \
+  assert_absent "$CASE/treehouse.log" \
     "parked-run-abort-unconfirmed: teardown returned the worktree after refusing"
-  kill -0 "$pid" 2>/dev/null || fail "parked-run-abort-unconfirmed: process reap ran before refusal"
-  kill -KILL "$pid" 2>/dev/null || true
+  program_lives own || fail "parked-run-abort-unconfirmed: process reap ran before refusal"
+  end_programs
   pass "teardown refuses before reap or removal when a task-owned run remains parked"
 }
 
