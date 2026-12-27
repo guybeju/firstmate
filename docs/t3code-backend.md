@@ -161,7 +161,10 @@ Remote secondmate backend support is defined in [`remote-secondmates.md`](remote
 
 Cleanup keeps all shared Firstmate safety checks.
 Before the slot returns to the pool, or before a secondmate home is removed, teardown interrupts any active run, archives the thread with `t3_thread_organize`, and requires T3 to read back `archived:true` with no active run, so no live thread can act in a slot another task may lease.
-T3 detaches the provider session as a separate effect after that read-back, so its Claude or Codex process can briefly outlive it: a worker's slot is cleared by teardown's worktree-process reaper, and a secondmate home, pooled or standalone, goes through the same reaper before it is returned or removed, keeping the home and its records when the process scan cannot complete.
+T3 detaches the provider session as a separate effect after that read-back, so its Claude or Codex process can briefly outlive it: teardown stops the programs that run in a worker's slot or in a secondmate home before it returns or removes the folder.
+Here it decides by the folder and the display alone, because T3 names no process that a program of the task could be traced to.
+It refuses before any signal when a program in the folder is connected to a display or when that cannot be read, and it still stops every other program there, whoever started it.
+This is the smaller step only: T3 Code is not cleared for use with the rule in [`bin/fm-folder-programs-lib.sh`](../bin/fm-folder-programs-lib.sh), which asks for all of its signs on the other backends.
 Secondmate retirement requires `lsof` to prove the home is quiet; without it, teardown refuses before it archives anything, preserving the thread, home, and records for retry.
 If spawn aborts after launching the thread and before T3 accepts its launch brief, including when T3 refuses the brief, cleanup uses the same proven close and keeps the lease when it fails, then prints the manual archive, environment-removal, and `treehouse return --force` steps.
 After a proven close it removes the environment files the spawn wrote into the slot or secondmate home, as teardown does, and keeps a worker's lease when that fails.
@@ -253,7 +256,8 @@ If a task's thread no longer reads back, release the task by hand:
    Skipping this hands the next holder of the slot a hidden `.codex/config.toml` overlay carrying the dead task's environment, and refuses the next T3 Codex spawn there.
    For a secondmate, release its own tasks in this same order, then run `bin/fm-t3code-codex-env.sh cleanup <home>`, remove the keys `FM_T3CODE_ENV_KEYS` lists, and `FM_T3CODE_ENV_KEYS` itself, from the home's `.claude/settings.local.json`, keeping the home's own entries, and remove the `config/t3code-token` symlink before releasing the home.
 3. For a worker, return its slot with `treehouse return --force <worktree>` from its project.
-   A secondmate has no separate task worktree, but its home may itself be leased: preserve its durable records and unlanded work, then return a pooled home with `treehouse return --force <home>` from the Firstmate code root, or remove a standalone home by hand.
+   The command stops every program that runs in that folder, whoever started it, so look first.
+   A secondmate has no separate task worktree, but its home may itself be leased: preserve its durable records and unlanded work, then return a pooled home with the same command, `treehouse return --force <home>`, from the Firstmate code root, or remove a standalone home by hand.
    Remove its line from the parent's `data/secondmates.md`.
 4. Remove the task record, `state/<id>.meta`, and its other `state/<id>.*` files.
 

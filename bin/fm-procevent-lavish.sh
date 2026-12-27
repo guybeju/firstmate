@@ -207,7 +207,7 @@ lavish_reply_compatible() {
 
 post_lavish_reply() {  # <artifact> <reply-file>
   local output
-  if ! output=$(lavish-axi reply "$1" --agent-reply-file "$2" 2>&1); then
+  if ! output=$("$SCRIPT_DIR/fm-lavish.sh" reply "$1" --agent-reply-file "$2" 2>&1); then
     [ -n "$output" ] || output="lavish-axi reply exited nonzero"
     die "Lavish did not accept the staged reply: $output"
   fi
@@ -448,9 +448,9 @@ cmd_poll() {
       fi
     fi
     if [ "$reply_pending" -eq 1 ]; then
-      lavish-axi poll "$artifact" --agent-reply "$reply_text" | poll_response_filter "$response"
+      "$SCRIPT_DIR/fm-lavish.sh" poll "$artifact" --agent-reply "$reply_text" | poll_response_filter "$response"
     else
-      lavish-axi poll "$artifact" | poll_response_filter "$response"
+      "$SCRIPT_DIR/fm-lavish.sh" poll "$artifact" | poll_response_filter "$response"
     fi
     pipeline_status=("${PIPESTATUS[@]}")
     reply_pending=0

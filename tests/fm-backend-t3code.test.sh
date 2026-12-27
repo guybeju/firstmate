@@ -1893,6 +1893,32 @@ test_spawn_refuses_raw_launch_command() {
   pass "fm-spawn.sh --backend t3code: refuses a raw launch command before any mutation"
 }
 
+test_spawn_abort_keeps_the_lease_while_a_program_runs_in_the_slot() {
+  local id out rc pid child
+  id=$(t3_uid t3abortprogram)
+  t3_case spawn-abort-program
+  t3_worker_setup "$id"
+  printf 'blocker\n' > "$WORKER_WT/.claude"
+  printf '.claude\n' >> "$(git -C "$WORKER_WT" rev-parse --git-path info/exclude)"
+  : > "$CASE_DIR/keep"
+  ( cd "$WORKER_WT" && exec python3 "$ROOT/tests/folder-program-standin.py" "$CASE_DIR/keep" ) &
+  child=$!
+  while [ ! -s "$CASE_DIR/keep.main.pid" ]; do sleep 0.05; done
+  pid=$(cat "$CASE_DIR/keep.main.pid")
+  out=$(t3_worker_spawn "$id" claude --model claude-sonnet-5); rc=$?
+  [ "$rc" -ne 0 ] || fail "the blocked spawn should abort"$'\n'"$out"
+  assert_contains "$(t3_dispatch_types)" t3_thread_organize "the fixture did not reach the archive"
+  [ "$(t3_log_line_of 'r.tool === "treehouse" && r.args.indexOf("return --force") === 0')" -eq 0 ] \
+    || fail "an abort must not return a slot with a running program in it"$'\n'"$out"
+  assert_contains "$out" "process $pid, " "the abort must name the program"
+  assert_contains "$out" "stays leased to $id" "the abort must say that the lease stays"
+  [ -n "$(ps -o pid= -p "$pid")" ] || fail "the abort stopped a program it did not start"
+  rm -f "$CASE_DIR/keep"
+  # Not every child: the fake T3 server is one too, and it stays.
+  wait "$child"
+  pass "fm-spawn.sh --backend t3code: an abort keeps the lease while a program runs in the slot"
+}
+
 test_spawn_abort_returns_lease_only_after_archive() {  # <ok|fail>
   local archive=$1 id out rc return_line
   id=$(t3_uid "t3abortz$archive")
@@ -2213,7 +2239,7 @@ test_secondmate_teardown_archives_thread_before_home_removal_without_project_del
     "$ROOT/bin/fm-teardown.sh" "$id" --force 2>&1 )
   rc=$?
   [ "$rc" -ne 0 ] || fail "teardown must refuse when it cannot prove the home's processes ended"$'\n'"$out"
-  assert_contains "$out" "cannot determine leaked processes" "the refusal names the unproven process scan"
+  assert_contains "$out" "cannot determine which programs run" "the refusal names the unproven process scan"
   assert_present "$home/AGENTS.md" "an unproven shutdown keeps the secondmate home"
   assert_present "$state/$id.meta" "an unproven shutdown keeps the endpoint record"
   kill -0 "$PROVIDER_PID" 2>/dev/null || fail "the refused teardown must not have touched the provider"
@@ -2807,6 +2833,7 @@ test_spawn_refuses_launch_settings_t3_cannot_honor codex-permission-mode restric
 test_spawn_codex_accepts_bypass_approval_mode
 test_spawn_refuses_launch_settings_t3_cannot_honor launch-env-allowlist HOME "config/launch-env-allowlist"
 test_spawn_refuses_raw_launch_command
+test_spawn_abort_keeps_the_lease_while_a_program_runs_in_the_slot
 test_spawn_abort_returns_lease_only_after_archive ok
 test_spawn_abort_returns_lease_only_after_archive fail
 test_uncertain_thread_launch_keeps_lease

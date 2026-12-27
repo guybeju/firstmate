@@ -310,20 +310,26 @@
 #     A run already terminal
 #     (an outcome is set) or not parked at a gate is left untouched. Idempotent:
 #     an already-aborted run reads back terminal and is skipped on retry.
-#   Fix 2 - reap leaked descendant processes. A backgrounded/disowned process
-#     started under the worktree (or its per-task tasktmp) does not receive the
-#     SIGHUP/SIGTERM that closing the backend pane sends to its own foreground
-#     process group, so it survives reparented to init (observed 2026-08-03:
-#     two `go test` binaries, deadlines blown past by ~100x, pinning CPU for
-#     hours with no live task meta to attribute them to once teardown had
-#     already removed it). reap_task_worktree_processes finds every process
-#     whose CURRENT WORKING DIRECTORY is this task's own worktree or tasktmp
-#     root via `lsof -a -d cwd` (cheap: bounded by process count, not by
-#     walking the worktree's file tree) and sends TERM, then KILL after a short
-#     grace period to any survivor whose process identity still matches. Both
-#     roots are unique per task and never
-#     shared, so this can never reach another task's or the primary's
-#     processes. Idempotent: nothing left to find is a silent no-op.
+#   Fix 2 - stop the task's own leftover programs. A program the worker started
+#     in the background does not get the hangup that closing the backend pane
+#     sends, so it can survive with the worktree (or the per-task tasktmp) as
+#     its working directory (observed 2026-08-03: two `go test` binaries pinning
+#     CPU for hours after their task was gone). A user's browser can have that
+#     working directory too, so the folder alone proves nothing.
+#     bin/fm-folder-programs-lib.sh owns which programs may be stopped and the
+#     refusal; this script asks it before the first change, renews its snapshot
+#     right before the pane is closed, and is the only sender of the signals:
+#     TERM, one second, KILL, with every sign read again before each. One
+#     program that may not be stopped means that none gets a signal. Every
+#     `treehouse return` and every folder removal then needs an empty folder,
+#     because treehouse itself stops whatever it finds there. --force overrides
+#     none of this. The children of a forced secondmate get the same rule.
+#     A secondmate's home is looked at the same way, except for its own loop and
+#     listeners, which its records name. After the terminal is closed the home's
+#     own scripts stop them, the loop first because each of its rounds starts
+#     missing listeners. What the mate itself started gets the signals above.
+#     The home must then be empty within 30 seconds, whatever those scripts
+#     report, or the retirement refuses and keeps it.
 #   Fix 3 - sweep abandoned remote job workers. A remote job worker started
 #     from a worktree's own bin/ outlives that worktree's removal without
 #     being reachable by Fix 2, because its working directory is wherever it
@@ -415,7 +421,9 @@ for _teardown_source in \
   fm-dod-lib.sh \
   fm-wake-lib.sh \
   fm-path-lib.sh \
-  fm-lease-lib.sh
+  fm-lease-lib.sh \
+  fm-folder-programs-lib.sh \
+  fm-procevent-lib.sh
 do
   teardown_require_source "$SCRIPT_DIR/$_teardown_source"
 done
@@ -448,6 +456,8 @@ unset _teardown_source
 . "$SCRIPT_DIR/fm-secondmate-home-paths-lib.sh"
 # shellcheck source=bin/fm-nm-run-lib.sh
 . "$SCRIPT_DIR/fm-nm-run-lib.sh"
+# shellcheck source=bin/fm-folder-programs-lib.sh
+. "$SCRIPT_DIR/fm-folder-programs-lib.sh"
 # The bounded remote-ref refresh is shared with the done-claim gate.
 # shellcheck source=bin/fm-dod-lib.sh
 . "$SCRIPT_DIR/fm-dod-lib.sh"
@@ -579,6 +589,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 # leases).
 # shellcheck source=bin/fm-lease-lib.sh
 . "$SCRIPT_DIR/fm-lease-lib.sh"
+# shellcheck source=bin/fm-procevent-lib.sh
+. "$SCRIPT_DIR/fm-procevent-lib.sh"
 # Role partition: forced teardown discards work, and the supervision branch
 # never discards anything - only an ordinary landed-work teardown is branch
 # territory (contract: bin/fm-lease-lib.sh).
@@ -1990,6 +2002,8 @@ STALE_WORKTREE_LOCK_RETRY_WAIT_SECS=$TREEHOUSE_RETURN_LOCK_RETRY_WAIT_SECS
 TEARDOWN_TREEHOUSE_LOCK_REFUSED=2
 TEARDOWN_WORKTREE_SAFETY_LOCK_BLOCKED=3
 TEARDOWN_PROCEVENT_RESTORE_FAILED=4
+# A program is in the folder: nothing may be returned or deleted there.
+TEARDOWN_FOLDER_IN_USE=5
 
 # True when treehouse/git stderr shows the transient index.lock "File exists" race.
 # Other return failures must not enter the retry path.
@@ -2050,18 +2064,28 @@ cleanup_stale_lock_for_safety_check() {
   return "$TEARDOWN_TREEHOUSE_LOCK_REFUSED"
 }
 
+# One try. treehouse stops every program in the folder, so none may be there.
+treehouse_return_once() {  # <dir> <cd-dir>; sets TREEHOUSE_RETURN_OUT
+  TREEHOUSE_RETURN_OUT=
+  fm_fp_require_empty "$1" || return "$TEARDOWN_FOLDER_IN_USE"
+  TREEHOUSE_RETURN_OUT=$( ( cd "$2" && treehouse return --force "$1" ) 2>&1 )
+}
+
 # Return a worktree/home via `treehouse return --force`, tolerating a transient or
 # stale git index.lock left by a killed crew process. See the script header.
 teardown_treehouse_return() {
   local dir=$1 cd_dir=$2 label=$3 post_cleanup_check=${4:-}
-  local out lock attempt=0 max_retries lock_desc
+  local out lock attempt=0 max_retries lock_desc rc=0
 
   # Capture stdout+stderr so non-lock failures stay visible and lock failures can
   # be matched by signature even when the lock file is already gone mid-check.
-  if out=$( ( cd "$cd_dir" && treehouse return --force "$dir" ) 2>&1 ); then
+  treehouse_return_once "$dir" "$cd_dir" || rc=$?
+  out=$TREEHOUSE_RETURN_OUT
+  if [ "$rc" = 0 ]; then
     [ -n "$out" ] && printf '%s\n' "$out"
     return 0
   fi
+  [ "$rc" != "$TEARDOWN_FOLDER_IN_USE" ] || return "$rc"
   [ -n "$out" ] && printf '%s\n' "$out" >&2
 
   if ! treehouse_return_is_index_lock_error "$out"; then
@@ -2083,11 +2107,15 @@ teardown_treehouse_return() {
     echo "teardown: $label return failed with transient git lock ($lock_desc); waiting ${TREEHOUSE_RETURN_LOCK_RETRY_WAIT_SECS}s and retrying ($attempt/${max_retries})" >&2
     sleep "$TREEHOUSE_RETURN_LOCK_RETRY_WAIT_SECS"
 
-    if out=$( ( cd "$cd_dir" && treehouse return --force "$dir" ) 2>&1 ); then
+    rc=0
+    treehouse_return_once "$dir" "$cd_dir" || rc=$?
+    out=$TREEHOUSE_RETURN_OUT
+    if [ "$rc" = 0 ]; then
       [ -n "$out" ] && printf '%s\n' "$out"
       echo "teardown: $label return succeeded on retry; lock cleared on its own" >&2
       return 0
     fi
+    [ "$rc" != "$TEARDOWN_FOLDER_IN_USE" ] || return "$rc"
     [ -n "$out" ] && printf '%s\n' "$out" >&2
 
     if ! treehouse_return_is_index_lock_error "$out"; then
@@ -2110,11 +2138,15 @@ teardown_treehouse_return() {
           return 1
         fi
       fi
-      if out=$( ( cd "$cd_dir" && treehouse return --force "$dir" ) 2>&1 ); then
+      rc=0
+      treehouse_return_once "$dir" "$cd_dir" || rc=$?
+      out=$TREEHOUSE_RETURN_OUT
+      if [ "$rc" = 0 ]; then
         [ -n "$out" ] && printf '%s\n' "$out"
         echo "teardown: $label return succeeded after stale-lock cleanup" >&2
         return 0
       fi
+      [ "$rc" != "$TEARDOWN_FOLDER_IN_USE" ] || return "$rc"
       [ -n "$out" ] && printf '%s\n' "$out" >&2
       echo "teardown: $label return still failing after stale-lock cleanup" >&2
       return 1
@@ -2405,233 +2437,83 @@ conclude_task_no_mistakes_run() {  # <worktree>
   return 1
 }
 
-# Fix 2 (see script header): pids of every process whose CURRENT WORKING
-# DIRECTORY is exactly $1 or under it, from one bounded system-wide `lsof -a
-# -d cwd` scan (never the recursive +D file-tree walk, which lsof itself
-# documents as slow). Never $$ (this script's own pid). Empty output when
-# nothing matches; failure means the scan could not establish a safe result.
-pids_with_cwd_under() {  # <dir>
-  local dir=$1 out pid path line
-  [ -n "$dir" ] && [ -d "$dir" ] || return 0
-  dir=$(cd "$dir" && pwd -P) || return 1
-  out=$(lsof -a -d cwd -Fpn 2>/dev/null) || return 1
-  [ -n "$out" ] || return 0
-  pid=
-  while IFS= read -r line; do
-    case "$line" in
-      p*)
-        pid=${line#p}
-        case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-        ;;
-      fcwd) [ -n "$pid" ] || return 1 ;;
-      n*)
-        [ -n "$pid" ] || return 1
-        path=${line#n}
-        case "$path" in
-          "$dir"|"$dir"/*)
-            [ -n "$pid" ] && [ "$pid" != "$$" ] && printf '%s\n' "$pid"
-            ;;
-        esac
-        ;;
-      '') ;;
-      *) return 1 ;;
-    esac
-  done <<EOF
-$out
-EOF
-}
-
-task_process_identity() {  # <pid>
-  local pid=$1 proc_root stat_line starttime value
-  local -a stat_fields
-  proc_root=${FM_PROC_ROOT_OVERRIDE:-/proc}
-  if [ -r "$proc_root/$pid/stat" ]; then
-    stat_line=$(cat "$proc_root/$pid/stat" 2>/dev/null) || return 1
-    read -r -a stat_fields <<< "${stat_line##*)}"
-    [ "${#stat_fields[@]}" -ge 20 ] || return 1
-    starttime=${stat_fields[19]}
-    case "$starttime" in ''|*[!0-9]*) return 1 ;; esac
-    printf 'starttime=%s\n' "$starttime"
-    return 0
-  fi
-  value=$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null) || return 1
-  value=$(fm_nm_trim "$value")
-  [ -n "$value" ] || return 1
-  case "$value" in *$'\n'*|*$'\r'*) return 1 ;; esac
-  printf 'lstart=%s\n' "$value"
-}
-
-task_process_identity_matches() {  # <pid> <identity>
-  local current
-  current=$(task_process_identity "$1") || return 1
-  [ "$current" = "$2" ]
-}
-
-task_pid_list_contains() {  # <pid-list> <pid>
-  printf '%s\n' "$1" | grep -Fxq "$2"
-}
-
-task_pids_under_roots() {  # <dir>...
-  TASK_PIDS=
-  TASK_PIDS_FAILED_DIR=
-  local dir dir_pids pids=""
-  for dir in "$@"; do
-    [ -n "$dir" ] || continue
-    if ! dir_pids=$(pids_with_cwd_under "$dir"); then
-      TASK_PIDS_FAILED_DIR=$dir
-      return 1
-    fi
-    pids="$pids
-$dir_pids"
-  done
-  TASK_PIDS=$(printf '%s\n' "$pids" | grep -E '^[0-9]+$' | sort -un || true)
-}
-
-reap_task_backend_process_group() {  # <label>
-  local label=$1 leader leader_start pgid current_pgid own_pgid
-  if [ "$BACKEND" != tmux ]; then
-    echo "warning: lsof is unavailable; cannot resolve a process-group fallback for $BACKEND task $ID" >&2
-    return 0
-  fi
-  leader=$(tmux display-message -p -t "$T" '#{pane_pid}' 2>/dev/null) || leader=""
-  case "$leader" in ''|*[!0-9]*)
-    echo "warning: lsof is unavailable; cannot resolve the tmux pane process group for $ID" >&2
-    return 0
-    ;;
+# Fix 2 (see script header). The process of the task's terminal, as far as the
+# terminal can name it or fm-spawn recorded it. Without one nothing in the
+# folders counts as the task's own.
+task_terminal_pid() {  # <backend> <target>
+  case "$1" in
+    herdr)
+      fm_backend_source herdr && fm_backend_herdr_parse_target "$2" || return 1
+      fm_backend_herdr_cli "$FM_BACKEND_HERDR_SESSION" pane process-info \
+        --pane "$FM_BACKEND_HERDR_PANE" 2>/dev/null \
+        | jq -er --arg pane "$FM_BACKEND_HERDR_PANE" '.result
+            | select(.type == "pane_process_info").process_info
+            | select(.pane_id == $pane).shell_pid
+            | select(type == "number" and . > 1) | floor' 2>/dev/null
+      ;;
+    tmux) [ -n "$2" ] && tmux display-message -p -t "$2" '#{pane_pid}' 2>/dev/null ;;
   esac
-  leader_start=$(task_process_identity "$leader") || {
-    echo "warning: lsof is unavailable; cannot identify the tmux pane process group for $ID" >&2
-    return 0
-  }
-  pgid=$(ps -o pgid= -p "$leader" 2>/dev/null) || pgid=""
-  pgid=$(printf '%s' "$pgid" | tr -d '[:space:]')
-  case "$pgid" in ''|*[!0-9]*|0|1)
-    echo "warning: lsof is unavailable; cannot resolve the tmux pane process group for $ID" >&2
-    return 0
-    ;;
-  esac
-  own_pgid=$(ps -o pgid= -p "$$" 2>/dev/null) || own_pgid=""
-  own_pgid=$(printf '%s' "$own_pgid" | tr -d '[:space:]')
-  if [ "$pgid" = "$own_pgid" ]; then
-    echo "warning: lsof is unavailable; refusing to signal teardown's own process group for $ID" >&2
-    return 0
-  fi
-  task_process_identity_matches "$leader" "$leader_start" || return 0
-  current_pgid=$(ps -o pgid= -p "$leader" 2>/dev/null) || current_pgid=""
-  current_pgid=$(printf '%s' "$current_pgid" | tr -d '[:space:]')
-  [ "$current_pgid" = "$pgid" ] || return 0
-  echo "teardown: reaping leaked $label process group for $ID: $pgid" >&2
-  kill -TERM -- "-$pgid" 2>/dev/null || true
-  sleep 1
-  if task_process_identity_matches "$leader" "$leader_start" \
-     && [ "$(ps -o pgid= -p "$leader" 2>/dev/null | tr -d '[:space:]')" = "$pgid" ] \
-     && kill -0 -- "-$pgid" 2>/dev/null; then
-    echo "teardown: force-killing leaked $label process group for $ID: $pgid" >&2
-    kill -KILL -- "-$pgid" 2>/dev/null || true
-  fi
 }
 
-# Reap every process rooted (by cwd) under this task's own worktree or tasktmp
-# - both unique per task and never shared - before either is removed. TERM
-# first, then KILL after a short grace period for anything still alive; a
-# process that exits on its own between the two passes is simply absent from
-# the recheck. A missing lsof uses the backend process-group fallback; an lsof
-# scan error refuses before destructive teardown.
-reap_task_worktree_processes() {  # <label> <dir>...
-  local label=$1 pids pid identity current_pids i pass=1 max_passes=3
-  local -a tracked_pids tracked_identities remaining_pids remaining_identities
+begin_task_programs() {  # <task-id> <state> <backend> <target>
+  local policy=terminal pid
+  [ "$3" != t3code ] || policy=folder
+  fm_fp_begin "$1" "$(meta_value "$2/$1.meta" spawn_gen)" "$policy"
+  case "$3" in
+    herdr|tmux)
+      pid=$(task_terminal_pid "$3" "$4") || return 0
+      fm_fp_set_root "$pid" || true
+      ;;
+    *) fm_fp_set_recorded_root "$2" "$1" || true ;;
+  esac
+}
+
+# Judges the programs in the folders and refuses when one may not be stopped.
+# <first> is for the look before anything was changed, <late> for a later one.
+require_task_programs() {  # <first|late> <dir>...
+  local moment=$1 status=0
   shift
-  if ! command -v lsof >/dev/null 2>&1; then
-    reap_task_backend_process_group "$label"
-    return 0
-  fi
-  while [ "$pass" -le "$max_passes" ]; do
-    if ! task_pids_under_roots "$@"; then
-      echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
-      return 1
-    fi
-    pids=$TASK_PIDS
-    [ -n "$pids" ] || return 0
-    tracked_pids=()
-    tracked_identities=()
-    while IFS= read -r pid; do
-      [ -n "$pid" ] || continue
-      if ! identity=$(task_process_identity "$pid"); then
-        if ! task_pids_under_roots "$@"; then
-          echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
-          return 1
-        fi
-        if task_pid_list_contains "$TASK_PIDS" "$pid"; then
-          echo "REFUSED: cannot verify leaked process $pid identity for $ID; preserving the worktree/tasktmp for manual inspection or retry." >&2
-          return 1
-        fi
-        continue
-      fi
-      tracked_pids+=("$pid")
-      tracked_identities+=("$identity")
-    done <<EOF
-$pids
-EOF
-    if [ "${#tracked_pids[@]}" -eq 0 ]; then
-      pass=$((pass + 1))
-      continue
-    fi
-    if ! task_pids_under_roots "$@"; then
-      echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
-      return 1
-    fi
-    current_pids=$TASK_PIDS
-    echo "teardown: reaping leaked $label process(es) for $ID: $(printf '%s' "$pids" | tr '\n' ' ')" >&2
-    for i in "${!tracked_pids[@]}"; do
-      pid=${tracked_pids[$i]}
-      identity=${tracked_identities[$i]}
-      if task_pid_list_contains "$current_pids" "$pid" \
-         && task_process_identity_matches "$pid" "$identity"; then
-        kill -TERM "$pid" 2>/dev/null || true
-      fi
-    done
-    sleep 1
-    if ! task_pids_under_roots "$@"; then
-      echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
-      return 1
-    fi
-    current_pids=$TASK_PIDS
-    remaining_pids=()
-    remaining_identities=()
-    for i in "${!tracked_pids[@]}"; do
-      pid=${tracked_pids[$i]}
-      identity=${tracked_identities[$i]}
-      if task_pid_list_contains "$current_pids" "$pid" \
-         && task_process_identity_matches "$pid" "$identity"; then
-        remaining_pids+=("$pid")
-        remaining_identities+=("$identity")
-      fi
-    done
-    if [ "${#remaining_pids[@]}" -gt 0 ]; then
-      echo "teardown: force-killing leaked $label process(es) for $ID: ${remaining_pids[*]}" >&2
-      if ! task_pids_under_roots "$@"; then
-        echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
-        return 1
-      fi
-      current_pids=$TASK_PIDS
-      for i in "${!remaining_pids[@]}"; do
-        pid=${remaining_pids[$i]}
-        identity=${remaining_identities[$i]}
-        if task_pid_list_contains "$current_pids" "$pid" \
-           && task_process_identity_matches "$pid" "$identity"; then
-          kill -KILL "$pid" 2>/dev/null || true
-        fi
-      done
-    fi
-    pass=$((pass + 1))
-  done
-  if ! task_pids_under_roots "$@"; then
-    echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
-    return 1
-  fi
-  [ -z "$TASK_PIDS" ] && return 0
-  echo "REFUSED: leaked $label processes for $ID remain after $max_passes reap attempts; preserving the worktree/tasktmp for manual inspection or retry." >&2
+  fm_fp_judge "$@" || status=$?
+  [ "$status" != 0 ] || return 0
+  fm_fp_refuse "$moment" "$status" "$@"
   return 1
+}
+
+# The same for a secondmate's home, without the home's own loop and listeners.
+require_home_programs() {  # <first|late> <home>
+  fm_fp_leave_out_home "$2"
+  require_task_programs "$1" "$2"
+}
+
+signal_task_programs() {  # <TERM|KILL>
+  local pid identity name
+  echo "teardown: $1 to programs that $FM_FP_TASK started: $(awk '{ printf "%s ", $1 }' <<< "$FM_FP_OWN")" >&2
+  while read -r pid identity; do
+    [ -n "$pid" ] || continue
+    name=$(fm_fp_name "$pid")
+    fm_fp_same "$pid" "$identity" || continue
+    kill -"$1" "$pid" 2>/dev/null || continue
+    case ", $FM_FP_STOPPED," in
+      *" process $pid,"*) ;;
+      *) FM_FP_STOPPED="${FM_FP_STOPPED:+$FM_FP_STOPPED, }$name process $pid" ;;
+    esac
+  done <<< "$FM_FP_OWN"
+}
+
+# Every signal follows a full judgement. The first one freezes the snapshot, so
+# a program that appears later is not the task's own and ends the cleanup.
+stop_task_programs() {  # <dir>...
+  local signal
+  for _ in 1 2 3; do
+    for signal in TERM KILL; do
+      require_task_programs late "$@" || return 1
+      [ -n "$FM_FP_OWN" ] || break 2
+      FM_FP_FROZEN=1
+      signal_task_programs "$signal"
+      [ "$signal" = KILL ] || sleep 1
+    done
+  done
+  fm_fp_require_empty "$@"
 }
 
 require_orca_worktree_path_match() {
@@ -2920,6 +2802,7 @@ safe_rm_rf() {
 safe_rm_rf_child_worktree() {
   local target=$1 project=$2
   validate_child_worktree_for_removal "$target" "$project" >/dev/null || return 1
+  fm_fp_require_empty "$target" || return "$TEARDOWN_FOLDER_IN_USE"
   rm -rf -- "$target"
 }
 
@@ -2979,13 +2862,67 @@ EOF
 # t3code_secondmate_home_shutdown_barrier: T3 detaches a provider session as a
 # separate effect after its thread's archive reads back, so the secondmate's
 # Claude or Codex process, and anything it started, can still be running in
-# the home after the proven archive. Worker teardown's worktree reaper never
-# runs for a secondmate, so the same structural reaper runs here, over the
-# home, before it is returned or removed; without lsof nothing can prove the
-# home is quiet, and the home and its records are kept.
+# the home after the proven archive. They are stopped here, over the home,
+# before it is returned or removed; without lsof nothing can prove the home is
+# quiet, and the home and its records are kept.
 t3code_secondmate_home_shutdown_barrier() {  # <home> <task-id>
   t3code_secondmate_lsof_check "$2" "$1" || return 1
-  reap_task_worktree_processes "secondmate home" "$1"
+  settle_home_programs "$1"
+}
+
+# --- a home's own loop (script header, Fix 2) ---------------------------------
+
+firstmate_home_loop_lives() {  # <home>
+  local pid
+  pid=$(cat "$1/state/.watch.lock/pid" 2>/dev/null) && fm_pid_alive "$pid"
+}
+
+require_firstmate_home_loop_script() {  # <home> <label>
+  local script="$1/bin/fm-watch-arm.sh"
+  firstmate_home_loop_lives "$1" || return 0
+  [ ! -f "$script" ] || [ -L "$script" ] || [ ! -x "$script" ] || return 0
+  echo "REFUSED: $2 $1 has a live monitoring loop but no usable bin/fm-watch-arm.sh to stop it; restore the home script and rerun teardown" >&2
+  return 1
+}
+
+# The home is named explicitly: with an inherited state folder the script would
+# compare the lock of the home that does this cleanup. Its result decides
+# nothing; settle_home_programs looks at the home itself.
+stop_firstmate_home_loop() {  # <home> <label>
+  require_firstmate_home_loop_script "$1" "$2" || return 1
+  firstmate_home_loop_lives "$1" || return 0
+  env -u FM_STATE_OVERRIDE -u FM_ROOT_OVERRIDE -u FM_CONFIG_OVERRIDE -u STATE \
+    FM_HOME="$1" "$1/bin/fm-watch-arm.sh" --stop >&2 || true
+}
+
+# Waits until no program is left in the home whose terminal is closed. Only the
+# mate's own programs get a signal, and only while nothing else is there.
+settle_home_programs() {  # <home>
+  local deadline=$((SECONDS + 30)) signal=TERM status
+  FM_FP_STOPPED="${FM_FP_STOPPED:+$FM_FP_STOPPED, }the terminal, the monitoring loop and the listeners of this home"
+  FM_FP_FROZEN=1
+  while :; do
+    status=0
+    fm_fp_judge "$1" || status=$?
+    [ "$status" = 2 ] || [ -n "$FM_FP_FOUND" ] || return 0
+    [ "$SECONDS" -lt "$deadline" ] || break
+    if [ "$status" = 0 ] && [ -n "$FM_FP_OWN" ]; then
+      signal_task_programs "$signal"
+      signal=KILL
+    fi
+    sleep 1
+  done
+  fm_fp_refuse_rest "$status" "$1"
+}
+
+stop_firstmate_home_programs() {  # <home> <label> <task-id> <backend>
+  stop_firstmate_home_loop "$1" "$2" || return 1
+  cleanup_firstmate_home_process_events "$1" "$2" || return 1
+  if [ "$4" = t3code ]; then
+    t3code_secondmate_home_shutdown_barrier "$1" "$3"
+  else
+    settle_home_programs "$1"
+  fi
 }
 
 # A pool slot keeps ignored files across `treehouse return`, so a retired home's
@@ -3042,12 +2979,7 @@ remove_firstmate_home() {  # <home> <label> <task-id> <backend>
     { fm_backend_source t3code && fm_backend_t3code_home_env_cleanup "$abs_home_path"; } || return 1
   fi
   process_event_backup=$(snapshot_firstmate_home_process_events "$abs_home_path" "$label") || return 1
-  if ! cleanup_firstmate_home_process_events "$abs_home_path" "$label"; then
-    restore_firstmate_home_process_events "$abs_home_path" "$label" "$process_event_backup" || return $?
-    return 1
-  fi
-  if [ "$backend" = t3code ] \
-    && ! t3code_secondmate_home_shutdown_barrier "$abs_home_path" "$expected_id"; then
+  if ! stop_firstmate_home_programs "$abs_home_path" "$label" "$expected_id" "$backend"; then
     restore_firstmate_home_process_events "$abs_home_path" "$label" "$process_event_backup" || return $?
     return 1
   fi
@@ -3156,7 +3088,8 @@ restore_firstmate_home_process_events() {
   if [ ! -f "$runner" ] || [ -L "$runner" ] || [ ! -x "$runner" ]; then
     runner="$SCRIPT_DIR/fm-procevent.sh"
   fi
-  if ! FM_HOME="$home" FM_ROOT_OVERRIDE="$FM_ROOT" "$runner" reconcile >/dev/null; then
+  if ! env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u STATE \
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$FM_ROOT" "$runner" reconcile >/dev/null; then
     echo "error: process-event restoration could not rearm $label $home; active waits may remain retired; recover registrations from $backup" >&2
     return "$TEARDOWN_PROCEVENT_RESTORE_FAILED"
   fi
@@ -3170,7 +3103,8 @@ cleanup_firstmate_home_process_events() {
     echo "REFUSED: $label $home has process-event state but no sweep-capable bin/fm-procevent.sh; restore the home script and rerun teardown" >&2
     return 1
   fi
-  if ! FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$runner" sweep-home; then
+  if ! env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u STATE \
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$runner" sweep-home; then
     echo "REFUSED: process-event cleanup is incomplete for $label $home; preserving the home, lease, and retirement records for retry" >&2
     return 1
   fi
@@ -3182,12 +3116,14 @@ cleanup_firstmate_home_process_events() {
 
 preflight_firstmate_home_process_events() {
   local home=$1 label=$2 runner="$1/bin/fm-procevent.sh"
+  require_firstmate_home_loop_script "$home" "$label" || return 1
   firstmate_home_has_process_events "$home" || return 0
   if [ ! -f "$runner" ] || [ -L "$runner" ] || [ ! -x "$runner" ]; then
     echo "REFUSED: $label $home has process-event state but no sweep-capable bin/fm-procevent.sh; restore the home script and rerun teardown" >&2
     return 1
   fi
-  if ! FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$runner" sweep-home --preflight >/dev/null; then
+  if ! env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u STATE \
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$runner" sweep-home --preflight >/dev/null; then
     echo "REFUSED: process-event cleanup cannot safely proceed for $label $home; preserving the home, lease, and retirement records for retry" >&2
     return 1
   fi
@@ -3428,6 +3364,45 @@ validate_firstmate_home_children_removal() {
   done
 }
 
+# The worktree of a child whose programs its cleanup looks at: none when the
+# slot already belongs to another task.
+child_program_worktree() {  # <child-meta> <child-id>
+  local wt proj rc=0
+  wt=$(meta_value "$1" worktree)
+  proj=$(meta_value "$1" project)
+  [ -n "$wt" ] && [ -d "$wt" ] || return 0
+  if fm_treehouse_pool_slot "$proj" "$wt"; then
+    require_owned_worktree_slot_record "$2" "$wt" 2>/dev/null || rc=$?
+  fi
+  [ "$rc" -eq "$TEARDOWN_SLOT_REASSIGNED_RC" ] || printf '%s\n' "$wt"
+}
+
+child_terminal_target() {  # <child-meta> <backend>
+  if [ "$2" = orca ]; then meta_value "$1" terminal; else fm_backend_target_of_meta "$1"; fi
+}
+
+# The look before the first child is touched. cleanup_firstmate_home_children
+# looks again at each child right before it closes that child's terminal.
+preflight_firstmate_home_child_programs() {  # <home>
+  local sub_state="$1/state" child_meta child_id child_backend child_home
+  for child_meta in "$sub_state"/*.meta; do
+    [ -e "$child_meta" ] || continue
+    child_id=$(basename "$child_meta" .meta)
+    child_backend=$(fm_backend_of_meta "$child_meta")
+    begin_task_programs "$child_id" "$sub_state" "$child_backend" \
+      "$(child_terminal_target "$child_meta" "$child_backend")"
+    if [ "$(meta_value "$child_meta" kind)" = secondmate ]; then
+      child_home=$(meta_value "$child_meta" home)
+      [ -n "$child_home" ] || child_home=$(meta_value "$child_meta" worktree)
+      require_home_programs first "$child_home" || return 1
+      preflight_firstmate_home_child_programs "$child_home" || return 1
+      continue
+    fi
+    require_task_programs first "$(child_program_worktree "$child_meta" "$child_id")" \
+      "$(meta_value "$child_meta" tasktmp)" || return 1
+  done
+}
+
 TEARDOWN_HERDR_LOCK_RECORDS=
 teardown_release_herdr_locks() {
   local lock_session lock_path
@@ -3576,7 +3551,9 @@ preflight_firstmate_home_herdr_children() {  # <home>
 # task's records deliberately AND continuing is actually reachable: the
 # worktree is already returned by then and nothing after it needs the backend
 # that could not close.
-# It is 0 everywhere else. The Orca site refuses under --force too, because
+# For a secondmate it is 0 there too: its home's loop is stopped and its home
+# removed only after its terminal is confirmed closed. It is 0 everywhere else.
+# The Orca site refuses under --force too, because
 # the step immediately after it removes the Orca worktree through the same CLI
 # whose absence is the only thing that arm ever reports, so a forced continue
 # would die there having removed nothing while this message claimed otherwise.
@@ -3608,6 +3585,10 @@ endpoint_close_refusal() {  # <subject> <backend> <target> <honors-force>
 
 cleanup_firstmate_home_children() {
   local home=$1 archive_parent=${2:-$ID} sub_state child_meta child_id child_t child_wt child_proj child_kind child_home child_rex_home child_backend child_orca_worktree_id child_return_rc child_busy_gen child_owner_rc child_pool_slot
+  local -a child_folders
+  # Each level of homes works on one task at a time; its caller's stays intact.
+  local FM_FP_TASK FM_FP_POLICY FM_FP_TASK_START FM_FP_ROOT FM_FP_SNAPSHOT FM_FP_FROZEN FM_FP_STOPPED
+  local FM_FP_LEFT_ROOTS FM_FP_LEFT_OUT
   sub_state="$home/state"
   [ -d "$sub_state" ] || return 0
   for child_meta in "$sub_state"/*.meta; do
@@ -3618,16 +3599,20 @@ cleanup_firstmate_home_children() {
     child_kind=$(meta_value "$child_meta" kind)
     [ -n "$child_kind" ] || child_kind=ship
     child_backend=$(fm_backend_of_meta "$child_meta")
-    if [ "$child_backend" = orca ]; then
-      child_t=$(meta_value "$child_meta" terminal)
-    else
-      child_t=$(fm_backend_target_of_meta "$child_meta")
-    fi
+    child_t=$(child_terminal_target "$child_meta" "$child_backend")
     if [ "$child_backend" = orca ] && [ "$child_kind" != secondmate ]; then
       child_orca_worktree_id=$(require_orca_worktree_id "$child_meta") || return 1
       if [ -n "$child_wt" ] && [ -e "$child_wt" ]; then
         validate_child_worktree_for_removal "$child_wt" "$child_proj" >/dev/null || return 1
       fi
+    fi
+    begin_task_programs "$child_id" "$sub_state" "$child_backend" "$child_t"
+    if [ "$child_kind" != secondmate ]; then
+      child_folders=("$(child_program_worktree "$child_meta" "$child_id")" "$(meta_value "$child_meta" tasktmp)")
+      require_task_programs late "${child_folders[@]}" || return "$TEARDOWN_FOLDER_IN_USE"
+    else
+      child_home=$(meta_value "$child_meta" home)
+      require_home_programs late "${child_home:-$child_wt}" || return "$TEARDOWN_FOLDER_IN_USE"
     fi
     if [ -n "$child_t" ]; then
       if [ "$child_backend" = herdr ]; then
@@ -3660,6 +3645,9 @@ cleanup_firstmate_home_children() {
           || { endpoint_close_refusal "child $child_id" "$child_backend" "$child_t" 0; return 1; }
       fi
     fi
+    if [ "$child_kind" != secondmate ]; then
+      stop_task_programs "${child_folders[@]}" || return "$TEARDOWN_FOLDER_IN_USE"
+    fi
     teardown_export_records "$sub_state" "$child_id" || return 1
     if [ "$child_kind" = secondmate ]; then
       child_home=$(meta_value "$child_meta" home)
@@ -3674,6 +3662,7 @@ cleanup_firstmate_home_children() {
         rm -f "$child_wt/.claude/settings.local.json" "$child_wt/.opencode/plugins/fm-turn-end.js" \
           "$child_wt/.fm-grok-turnend" "$child_wt/.fm-kimi-turnend"
       fi
+      fm_fp_require_empty "$child_wt" || return "$TEARDOWN_FOLDER_IN_USE"
       fm_backend_remove_worktree "$child_backend" "$child_orca_worktree_id" || return 1
     elif [ -n "$child_wt" ] && [ -d "$child_wt" ]; then
       # The same ownership determination as the parent's own slot: a child
@@ -3707,13 +3696,13 @@ cleanup_firstmate_home_children() {
             fm_treehouse_slot_owner_release "$child_wt" "$child_id"
           else
             child_return_rc=$?
-            if [ "$child_return_rc" -eq "$TEARDOWN_TREEHOUSE_LOCK_REFUSED" ]; then
-              return "$child_return_rc"
-            fi
-            safe_rm_rf_child_worktree "$child_wt" "$child_proj"
+            case "$child_return_rc" in
+              "$TEARDOWN_TREEHOUSE_LOCK_REFUSED"|"$TEARDOWN_FOLDER_IN_USE") return "$child_return_rc" ;;
+            esac
+            safe_rm_rf_child_worktree "$child_wt" "$child_proj" || return $?
           fi
         else
-          safe_rm_rf_child_worktree "$child_wt" "$child_proj"
+          safe_rm_rf_child_worktree "$child_wt" "$child_proj" || return $?
         fi
       fi
     fi
@@ -3736,6 +3725,7 @@ cleanup_firstmate_home_children() {
       "$sub_state/$child_id.cursor-session" "$sub_state/$child_id.reconcile-nudged" \
       "$sub_state/$child_id.claude-settings.json" "$sub_state/$child_id.devin-config.json" \
       "$sub_state/$child_id.polytoken-busy.sh" \
+      "$(fm_fp_record_path "$sub_state" "$child_id")" \
       "$sub_state/.$child_id.branch-outcome-index"
     rm -rf "$sub_state/$child_id.kiro-home"
     chmod u+w "$sub_state/$child_id.git-hooks" 2>/dev/null || true
@@ -3804,10 +3794,17 @@ fi
 
 if [ "$KIND" = secondmate ]; then
   preflight_firstmate_home_process_event_tree "$HOME_PATH" "secondmate home" || exit 1
+  [ "$FORCE" != "--force" ] || preflight_firstmate_home_child_programs "$HOME_PATH" || exit 1
+  begin_task_programs "$ID" "$STATE" "$BACKEND" "$T"
+  require_home_programs first "$HOME_PATH" || exit 1
 fi
 
 if [ "$KIND" = secondmate ] && [ "$FORCE" = "--force" ]; then
-  cleanup_firstmate_home_children "$HOME_PATH" || exit $?
+  cleanup_firstmate_home_children "$HOME_PATH" || {
+    rc=$?
+    [ "$rc" != "$TEARDOWN_FOLDER_IN_USE" ] || rc=1
+    exit "$rc"
+  }
 fi
 
 if [ "$KIND" = scout ] && [ "$FORCE" != "--force" ]; then
@@ -3915,6 +3912,15 @@ if [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ]; then
   }
 fi
 
+# The folders whose programs this cleanup looks at. A slot that already belongs
+# to another task is not one of them: its programs are neither named nor counted.
+TASK_FOLDERS=("$TASK_TMP")
+! teardown_owns_worktree || TASK_FOLDERS=("$WT" "$TASK_TMP")
+if [ "$KIND" != secondmate ]; then
+  begin_task_programs "$ID" "$STATE" "$BACKEND" "$T"
+  require_task_programs first "${TASK_FOLDERS[@]}" || exit 1
+fi
+
 # The initial landed/discard-work checks above have passed (or --force skipped
 # them). Fix 1 and Fix 2 (see script header) run here, unconditionally on
 # --force, and before branch deletion or worktree return - a still-parked run or a
@@ -3967,6 +3973,13 @@ if [ "$BACKEND" = herdr ] \
   fi
 fi
 
+# The close ends the terminal, and with it the way to tell what it started.
+if [ "$BACKEND:$KIND" = herdr:secondmate ]; then
+  require_home_programs late "$HOME_PATH" || exit 1
+elif [ "$BACKEND" = herdr ]; then
+  require_task_programs late "${TASK_FOLDERS[@]}" || exit 1
+fi
+
 if [ "$HERDR_PRESENTATION_RETIRE_CANDIDATE" = 1 ]; then
   # The presentation lock was acquired above, before any destructive step; a
   # contended lock already refused this teardown while everything was intact.
@@ -4017,10 +4030,8 @@ if [ "$BACKEND" = herdr ]; then
   fi
 fi
 
-if [ "$KIND" != secondmate ] && teardown_owns_worktree; then
-  reap_task_worktree_processes worktree "$WT" "$TASK_TMP"
-elif [ "$KIND" != secondmate ]; then
-  reap_task_worktree_processes tasktmp "$TASK_TMP"
+if [ "$KIND" != secondmate ]; then
+  stop_task_programs "${TASK_FOLDERS[@]}" || exit 1
 fi
 
 # A worker can write after the first proof, including while its run is concluded
@@ -4147,6 +4158,7 @@ if [ "$BACKEND" = orca ] && [ "$KIND" != secondmate ]; then
     fm_backend_kill "$BACKEND" "$T" "$(meta_value "$META" zellij_tab_id)" "fm-$ID" \
       || { endpoint_close_refusal "$ID" "$BACKEND" "$T" 0; exit 1; }
   fi
+  fm_fp_require_empty "$WT" || exit 1
   fm_backend_remove_worktree "$BACKEND" "$ORCA_WORKTREE_ID"
 elif [ "$KIND" != secondmate ] && ! teardown_owns_worktree; then
   :
@@ -4192,10 +4204,13 @@ elif [ -d "$WT" ] && [ "$KIND" != secondmate ]; then
   fm_treehouse_slot_owner_release "$WT" "$ID"
 fi
 
+if [ "$KIND" = secondmate ] && [ "$BACKEND" != herdr ]; then
+  require_home_programs late "$HOME_PATH" || exit 1
+fi
 if [ "$BACKEND" = rex ] && [ "$KIND" = secondmate ] && [ "$TEARDOWN_WINDOWLESS" != 1 ]; then
   ( unset FM_ROOT_OVERRIDE; FM_HOME="$HOME_PATH" FM_ROOT="$HOME_PATH" STATE="$HOME_PATH/state" \
     fm_backend_kill "$BACKEND" "$T" "" "fm-$ID" ) \
-    || endpoint_close_refusal "$ID" "$BACKEND" "$T" 1 || exit 1
+    || endpoint_close_refusal "$ID" "$BACKEND" "$T" 0 || exit 1
 elif [ "$BACKEND" != orca ] && [ "$BACKEND" != t3code ] && [ "$BACKEND" != herdr ] && [ "$TEARDOWN_WINDOWLESS" != 1 ]; then
   # Undo Firstmate's own opt-in Rex attention mark, progress, and tint first
   # (bin/fm-rex-marks.sh), so a pane the close cannot reach is not left showing
@@ -4204,7 +4219,7 @@ elif [ "$BACKEND" != orca ] && [ "$BACKEND" != t3code ] && [ "$BACKEND" != herdr
     FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-rex-marks.sh" clear "$ID" >/dev/null 2>&1 || true
   fi
   fm_backend_kill "$BACKEND" "$T" "$(meta_value "$META" zellij_tab_id)" "fm-$ID" \
-    || endpoint_close_refusal "$ID" "$BACKEND" "$T" 1 || exit 1
+    || endpoint_close_refusal "$ID" "$BACKEND" "$T" "$([ "$KIND" = secondmate ] && echo 0 || echo 1)" || exit 1
 fi
 if [ "$KIND" != secondmate ]; then
   if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
@@ -4281,6 +4296,7 @@ rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" \
   "$STATE/$ID.claude-settings.json" "$STATE/$ID.devin-config.json" \
   "$STATE/$ID.polytoken-busy.sh" "$STATE/$ID.pr-register-refused" \
   "$STATE/$ID.review-park" "$STATE/.review-park-closed-$ID" \
+  "$(fm_fp_record_path "$STATE" "$ID")" \
   "$STATE/$ID.pr-register-timed-out" \
   "$STATE/.$ID.branch-outcome-index" \
   "$STATE/.secondmate-relaunch-$ID" "$STATE/.secondmate-relaunch-bound-$ID"

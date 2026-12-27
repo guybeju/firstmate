@@ -253,9 +253,12 @@ An endpoint close that could not be made stops the retirement before any record 
 Removing a leased home releases its durable treehouse lease via `treehouse return`, so the pool slot is freed for reuse rather than left leased forever.
 Because the pool keeps ignored files, teardown first stages out the home's markers and private paths, including the `.claude/settings.local.json` permission rules granted to that mate, as listed in [`bin/fm-secondmate-home-paths-lib.sh`](../../../bin/fm-secondmate-home-paths-lib.sh).
 A plain-clone home with no pool slot is simply removed.
-If `treehouse return` fails for a leased home, teardown stops with state intact rather than raw-removing the directory and hiding a held lease.
+If `treehouse return` fails for a leased home, or a program still runs in it, teardown stops with state intact rather than raw-removing the directory and hiding a held lease.
 Before either return or direct removal, teardown asks the target home's process-event runner to retire its registrations and physically owned machine-wide claims through the safe generation-bound path.
 It refuses retirement while that cleanup is uncertain or unavailable, preserving the home and retirement records for a later retry.
+A program in the home that is neither the mate's own nor the home's own loop or listener refuses the retirement before anything is stopped; the refusal names it.
+Once the endpoint is closed, teardown stops the home's loop and listeners through the home's own scripts and needs the home empty before it returns or removes it.
+A refusal at that point keeps the home, but its endpoint and its loop are already stopped.
 Raw deletion is unsupported because a blocking process-event child can outlive its home.
 
 With `--force`, teardown is the explicit discard path.

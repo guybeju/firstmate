@@ -363,6 +363,40 @@ test_home_seed_warns_when_acquired_home_return_fails() {
   pass "home seed rollback warns when treehouse-acquired return fails"
 }
 
+test_home_seed_keeps_the_lease_while_a_program_runs_in_the_acquired_home() {
+  local base="$TMP_ROOT/dash-program" home acquired log err pid
+  home="$base/home"
+  acquired="$base/acquired-home"
+  err="$base/err"
+  mkdir -p "$home/projects" "$home/data" "$home/state"
+  fm_git_init_commit "$home/projects/alpha"
+  fm_git_add_origin "$home/projects/alpha" "$TMP_ROOT/remotes/dash-program-alpha.git"
+  printf '%s\n' '- alpha [direct-PR] - alpha project (added 2026-06-22)' > "$home/data/projects.md"
+  git clone --quiet "$ROOT" "$acquired"
+  printf 'other\n' > "$acquired/.fm-secondmate-home"
+  local fakebin
+  fakebin=$(make_fake_tmux "$base/fake")
+  log="$base/fake/tmux.log"
+  : > "$base/keep"
+  ( cd "$acquired" && exec python3 "$ROOT/tests/folder-program-standin.py" "$base/keep" ) &
+  while [ ! -s "$base/keep.main.pid" ]; do sleep 0.05; done
+  pid=$(cat "$base/keep.main.pid")
+
+  if PATH="$fakebin:$PATH" FM_HOME="$home" FM_FAKE_TREEHOUSE_HOME="$acquired" FM_FAKE_TMUX_LOG="$log" \
+    FM_SECONDMATE_CHARTER='dash acquired scope' FM_SECONDMATE_SCOPE='dash acquired scope' \
+    "$ROOT/bin/fm-home-seed.sh" dash - alpha >/dev/null 2>"$err"; then
+    fail "seed reused an acquired home marked for another secondmate"
+  fi
+  grep -F 'already marked for other' "$err" >/dev/null || fail "seed did not reach the rollback"
+  ! grep -F "treehouse return" "$log" >/dev/null || fail "the rollback returned a home with a running program in it"
+  assert_grep "process $pid, " "$err" "the rollback did not name the program"
+  grep -F "lease may still be held" "$err" >/dev/null || fail "the rollback did not say that the lease stays"
+  [ -n "$(ps -o pid= -p "$pid")" ] || fail "the rollback stopped a program it did not start"
+  rm -f "$base/keep"
+  wait
+  pass "home seed rollback keeps the lease and names the program that runs in the home"
+}
+
 test_home_seed_does_not_return_unsafe_acquired_home() {
   local home descendant fakebin log err
   home="$TMP_ROOT/dash-active-home"
@@ -3338,6 +3372,7 @@ test_home_seed_validate_rejects_nested_homes
 test_home_seed_uses_treehouse_acquired_home
 test_home_seed_returns_treehouse_acquired_home_on_assignment_failure
 test_home_seed_warns_when_acquired_home_return_fails
+test_home_seed_keeps_the_lease_while_a_program_runs_in_the_acquired_home
 test_home_seed_does_not_return_unsafe_acquired_home
 test_home_seed_rolls_back_failed_clone
 test_home_seed_refuses_missing_filled_charter

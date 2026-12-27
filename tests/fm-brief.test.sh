@@ -1674,6 +1674,7 @@ test_crewmate_scaffolds_forbid_pool_administration() {
   [ "$ship_cd_rule" = "$scout_cd_rule" ] \
     || fail "scout brief leading-cd rule is missing or differs from the ship brief"
   assert_grep "every sub-agent you launch" "$brief" "scout brief did not pass the leading-cd rule to sub-agents"
+  assert_grep "$ROOT/bin/fm-lavish.sh" "$brief" "the brief does not say how a page is opened outside the worktree"
 
   # The daemon half of the rule survived the fold.
   assert_grep "no-mistakes" "$brief" "scout brief lost the shared no-mistakes daemon rule"

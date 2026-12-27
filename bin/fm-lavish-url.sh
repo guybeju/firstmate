@@ -291,7 +291,7 @@ PYCLAIM
   # session from a refused one, so the server's own listing must show it open
   # before anything arms a poll on it.
   # A snapshot that never reaches a live session is withdrawn, not left behind.
-  if ! out=$(lavish-axi "$snap"); then
+  if ! out=$("$SCRIPT_DIR/fm-lavish.sh" "$snap"); then
     rm -f -- "$snap" "$meta"
     die "lavish-axi could not open $snap"
   fi
