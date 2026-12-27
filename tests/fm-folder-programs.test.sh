@@ -274,6 +274,56 @@ y"
   pass "a line break in a program's name hides neither its display nor its server"
 }
 
+test_a_display_in_a_folder_with_a_space_or_a_line_break_is_seen() {
+  local name
+  new_case split-paths
+  mkdir -p "$CASE/a b/.X11-unix" "$CASE/"$'c\nd'
+  # shellcheck disable=SC2016
+  in_terminal 'python3 "$S" "$K" --name x11 --display "${K%/*}/a b/.X11-unix/X77" &
+    python3 "$S" "$K" --name wayland --display "${K%/*}/c
+d/wayland-0" &'
+  fm_fp_set_root "$SHELL_PID" || fail "split-paths: the terminal's shell was refused"
+  started x11
+  started wayland
+  judge
+  expect_code 1 "$VERDICT" "split-paths: both programs were cleared"
+  for name in x11 wayland; do
+    assert_contains "$FM_FP_FOREIGN" "$(cat "$KEEP.$name.pid") connected to a display" "split-paths: $name"
+  done
+  end_case
+  pass "a space or a line break in the folder of a display's socket does not hide it"
+}
+
+# Prints a command that runs another one in a network namespace of its own.
+other_network() {
+  if unshare --user --map-root-user --net true 2>/dev/null; then
+    echo 'unshare --user --map-root-user --net'
+  elif bwrap --dev-bind / / --unshare-net true 2>/dev/null; then
+    echo 'bwrap --dev-bind / / --unshare-net'
+  else
+    return 1
+  fi
+}
+
+test_a_program_in_another_network_namespace_is_refused() {
+  local enter
+  if ! enter=$(other_network); then
+    echo "skip: another network namespace: neither unshare nor bwrap may make one here"
+    return 0
+  fi
+  new_case other-network
+  in_terminal "$enter"' python3 "$S" "$K" --name browser --display "${K%/*}/.X11-unix/X77" &'
+  started browser
+  [ "$(readlink "/proc/$PID/ns/net")" != "$(readlink /proc/self/ns/net)" ] \
+    || fail "other-network: the fixture shares this network namespace"
+  fm_fp_set_root "$SHELL_PID" || fail "other-network: the terminal's shell was refused"
+  judge
+  expect_code 1 "$VERDICT" "other-network: a program that ss cannot see was cleared"
+  assert_contains "$FM_FP_FOREIGN" "$PID its connections cannot be read" "other-network: the reason"
+  end_case
+  pass "a program in another network namespace is refused (${enter%% *})"
+}
+
 test_a_detached_server_is_refused_and_a_background_server_is_not() {
   new_case servers
   # shellcheck disable=SC2016
@@ -598,6 +648,8 @@ else
     test_another_folder_is_not_looked_at \
     test_a_program_on_a_display_is_refused \
     test_a_line_break_in_a_name_hides_no_connection \
+    test_a_display_in_a_folder_with_a_space_or_a_line_break_is_seen \
+    test_a_program_in_another_network_namespace_is_refused \
     test_a_detached_server_is_refused_and_a_background_server_is_not \
     test_the_folder_policy_asks_only_for_the_display \
     test_an_unreadable_sign_refuses_only_for_a_program_in_the_folder \

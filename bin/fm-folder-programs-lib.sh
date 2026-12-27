@@ -33,6 +33,7 @@
 # enough, and with neither the look fails. Display and TCP on Linux from ss and
 # the process's own descriptors; on macOS the display sign is a program path
 # inside an .app folder and TCP comes from lsof (from documentation, not tried).
+# A display that is reached over TCP (X11 through ssh) is not seen as a display.
 #
 # Use:
 #   fm_fp_begin <task-id> <spawn_gen> <terminal|folder>
@@ -303,11 +304,13 @@ fm_fp_scan() {  # <dir>...
 # descriptors. The process names that ss can print are never read: a name may
 # hold a line break and split its row.
 
-# The client end of every connection to an X11 or Wayland socket.
+# The client end of every connection to an X11 or Wayland socket. The path may
+# hold spaces and line breaks, so the row is matched from its end: path, number,
+# the peer's address (always *) and the peer's number.
 fm_fp_display_sockets() {
   local table
   table=$(ss -xH 2>/dev/null) || return 1
-  awk '$5 ~ /(\.X11-unix\/X|\/wayland-)[0-9]+$/ && $8 > 0 { print $8 }' <<< "$table"
+  awk '/(\.X11-unix\/X|\/wayland-)[0-9]+ +[0-9]+ +\* +[1-9][0-9]* *$/ { print $NF }' <<< "$table"
 }
 
 fm_fp_listen_sockets() {
@@ -339,9 +342,12 @@ fm_fp_read_connections() {
 }
 
 # The socket numbers a process holds. A descriptor that is closed meanwhile is
-# left out; one that may not be read fails the look.
+# left out; one that may not be read fails the look. ss lists only the sockets of
+# its own network namespace, so a process in another one fails the look too.
 fm_fp_sockets() {  # <pid>
   perl -e '
+    my ($own, $its) = map { readlink "/proc/$_/ns/net" } "self", $ARGV[0];
+    exit 1 unless defined $own && defined $its && $own eq $its;
     my $dir = "/proc/$ARGV[0]/fd";
     opendir(my $all, $dir) or exit 1;
     for my $fd (grep { /^[0-9]+$/ } readdir $all) {
