@@ -1756,18 +1756,21 @@ readable_record() {  # <file>
 
 EXPECTED_CHECKS='[]'
 
+# Whether the top home may have a file of expected checks. A config folder that
+# cannot be searched may hold one.
+expected_checks_may_exist() {  # <config folder>
+  [ -e "$1" ] || [ -L "$1" ] || return 1
+  [ -d "$1" ] && [ -x "$1" ] || return 0
+  [ -e "$1/expected-checks" ] || [ -L "$1/expected-checks" ]
+}
+
 # Set EXPECTED_CHECKS to the checks that the top home expects for this repository,
 # as entries of the set that github_read_required_contexts reads.
 read_expected_checks() {
-  local config file answer repo
+  local file answer repo
   fm_watches_top_home || { merge_refused "$FM_WATCHES_ERROR"; return 1; }
-  config="$FM_WATCHES_TOP/config"
-  file="$config/expected-checks"
-  [ -e "$config" ] || [ -L "$config" ] || return 0
-  # In a folder that cannot be searched, a file would look as if it were not there.
-  if [ -d "$config" ] && [ -x "$config" ]; then
-    [ -e "$file" ] || [ -L "$file" ] || return 0
-  fi
+  expected_checks_may_exist "$FM_WATCHES_TOP/config" || return 0
+  file="$FM_WATCHES_TOP/config/expected-checks"
   repo=$(printf '%s' "$PR_HOST/$PR_PATH" | tr '[:upper:]' '[:lower:]')
   # shellcheck disable=SC2016 # A jq program.
   if ! readable_record "$file" || ! answer=$(jq -Rsr --arg repo "$repo" '

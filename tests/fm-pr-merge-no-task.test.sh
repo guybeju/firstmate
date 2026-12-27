@@ -36,6 +36,7 @@ git -C "$WORKTREE" update-ref refs/remotes/origin/main "$(git -C "$WORKTREE" rev
 
 # The fakes log each call on one line and answer from files in $FM_TEST_CASE:
 #   view.json      what `gh pr view` shows, isCrossRepository included
+#   no-plan        when present, the forge's error text for a read of the branch rules
 #   required.json  the checks that the base branch requires, a JSON list of names
 #   outcome        what the read after the merge says
 #   merge-fails    the merge command fails with this text
@@ -70,7 +71,10 @@ case "$*" in
     ;;
   "api graphql"*) cat outcome ;;
   "api "*merge_queue*) [ ! -f queue ] || cat queue ;;
-  "api "*/rules/branches/*) printf '[]\n' ;;
+  "api "*/rules/branches/*)
+    [ ! -f no-plan ] || { cat no-plan >&2; exit 1; }
+    printf '[]\n'
+    ;;
   "api "*/branches/*)
     jq -c '{name: "main", protected: (. != []), protection: {enabled: (. != []),
       required_status_checks: {enforcement_level: (if . == [] then "off" else "everyone" end),
@@ -802,6 +806,9 @@ test_an_expected_check_that_has_not_reported_refuses() {
     view '.statusCheckRollup = []'
     merge_way
     refused "$way, no check ran" "required check 'Back end' has not reported at head $HEAD_SHA"
+    echo 'gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)' > "$CASE/no-plan"
+    merge_way
+    refused "$way, a plan without branch protection" "required check 'Back end' has not reported at head $HEAD_SHA"
     view '.statusCheckRollup = [{__typename: "CheckRun", name: "back end", status: "COMPLETED", conclusion: "SUCCESS"}]'
     merge_way
     refused "$way, a name in other capitals" "required check 'Back end' has not reported at head $HEAD_SHA"
