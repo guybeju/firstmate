@@ -2213,7 +2213,7 @@ test_secondmate_teardown_archives_thread_before_home_removal_without_project_del
     "$ROOT/bin/fm-teardown.sh" "$id" --force 2>&1 )
   rc=$?
   [ "$rc" -ne 0 ] || fail "teardown must refuse when it cannot prove the home's processes ended"$'\n'"$out"
-  assert_contains "$out" "cannot determine leaked processes" "the refusal names the unproven process scan"
+  assert_contains "$out" "cannot determine which programs run" "the refusal names the unproven process scan"
   assert_present "$home/AGENTS.md" "an unproven shutdown keeps the secondmate home"
   assert_present "$state/$id.meta" "an unproven shutdown keeps the endpoint record"
   kill -0 "$PROVIDER_PID" 2>/dev/null || fail "the refused teardown must not have touched the provider"

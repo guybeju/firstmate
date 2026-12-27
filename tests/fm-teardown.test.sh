@@ -2880,7 +2880,7 @@ test_lsof_error_never_clears_index_lock() {
   set -e
 
   expect_code 1 "$rc" "lsof-error-index-lock: teardown should refuse when lsof errors"
-  assert_grep "REFUSED: cannot determine leaked processes" "$case_dir/stderr" \
+  assert_grep "cannot determine which programs run in $case_dir/wt" "$case_dir/stderr" \
     "lsof-error-index-lock: teardown did not report the lsof failure"
   assert_not_contains "$(cat "$case_dir/stderr")" "removed provably-stale git lock" \
     "lsof-error-index-lock: teardown removed a lock after lsof failed"
@@ -5375,97 +5375,321 @@ test_own_autonomous_run_is_left_alone() {
   pass "a task-owned autonomous running step is left alone rather than aborted"
 }
 
-test_leaked_worktree_process_is_reaped() {
-  local case_dir rc pid
-  case_dir=$(make_case leaked-process-reap)
-  write_meta "$case_dir" no-mistakes ship
-  land_shippable_commit "$case_dir"
+# Programs in a task's folder (bin/fm-folder-programs-lib.sh owns the rule).
+# Every program is tests/folder-program-standin.py: it ends by itself when the
+# case's keep file is gone, so these cases send no signal of their own.
+STANDIN="$ROOT/tests/folder-program-standin.py"
 
-  # A backgrounded, disowned process rooted (by cwd) under the task's own
-  # worktree - the same shape the observed incident's leaked `go test`
-  # binaries took (reparented to init, no live task meta to attribute them
-  # to once an unpatched teardown had already run).
-  ( cd "$case_dir/wt" && exec sleep 300 ) &
-  pid=$!
-  disown
-  sleep 0.3
-  kill -0 "$pid" 2>/dev/null || fail "leaked-process-reap: setup sleeper did not start"
-
-  rc=0
-  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-
-  expect_code 0 "$rc" "leaked-process-reap: teardown should still succeed"
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -KILL "$pid" 2>/dev/null || true
-    fail "leaked-process-reap: leaked worktree process survived teardown"
-  fi
-  assert_grep "reaping leaked worktree process" "$case_dir/stderr" \
-    "leaked-process-reap: teardown did not report reaping the leaked process"
-  pass "a leaked descendant process rooted under the task's worktree is reaped by teardown, not left surviving"
+make_programs_case() {  # <name>; sets CASE
+  CASE=$(make_case "$1")
+  write_meta "$CASE" no-mistakes ship
+  printf '%s\n' "tasktmp=$CASE/tasktmp" >> "$CASE/state/task-x1.meta"
+  mkdir -p "$CASE/tasktmp" "$CASE/.X11-unix"
+  land_shippable_commit "$CASE"
+  : > "$CASE/keep"
+  use_programs_fakes
 }
 
-test_leaked_tasktmp_process_is_reaped() {
-  local case_dir rc pid
-  case_dir=$(make_case leaked-tasktmp-reap)
-  write_meta "$case_dir" no-mistakes ship
-  printf '%s\n' "tasktmp=$case_dir/tasktmp" >> "$case_dir/state/task-x1.meta"
-  mkdir -p "$case_dir/tasktmp"
-  land_shippable_commit "$case_dir"
-
-  ( cd "$case_dir/tasktmp" && exec sleep 300 ) &
-  pid=$!
-  disown
-  sleep 0.3
-  kill -0 "$pid" 2>/dev/null || fail "leaked-tasktmp-reap: setup sleeper did not start"
-
-  rc=0
-  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-
-  expect_code 0 "$rc" "leaked-tasktmp-reap: teardown should still succeed"
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -KILL "$pid" 2>/dev/null || true
-    fail "leaked-tasktmp-reap: leaked tasktmp process survived teardown"
-  fi
-  assert_grep "reaping leaked worktree process" "$case_dir/stderr" \
-    "leaked-tasktmp-reap: teardown did not report reaping the leaked tasktmp process"
-  pass "a leaked descendant process rooted under the task's per-task tasktmp is reaped by teardown too"
-}
-
-test_lsof_absent_reaps_tmux_process_group() {
-  local case_dir rc pid path_without_lsof
-  case_dir=$(make_case lsof-absent-process-group-reap)
-  write_meta "$case_dir" no-mistakes ship
-  land_shippable_commit "$case_dir"
-  path_without_lsof=$(make_path_without_lsof "$case_dir")
-  PATH="$path_without_lsof" command -v lsof >/dev/null 2>&1 \
-    && fail "lsof-absent-process-group-reap: fixture path unexpectedly exposes lsof"
-
-  perl -e 'setpgrp(0, 0); chdir shift or die; exec "sleep", "300"' "$case_dir/wt" &
-  pid=$!
-  disown
-  sleep 0.3
-  kill -0 "$pid" 2>/dev/null || fail "lsof-absent-process-group-reap: setup sleeper did not start"
-  cat > "$case_dir/fakebin/tmux" <<EOF
+# A terminal that names its shell's process, and a treehouse that logs.
+use_programs_fakes() {
+  cat > "$CASE/fakebin/tmux" <<EOF
 #!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$CASE/tmux.log"
 if [ "\${1:-}" = display-message ] && [ "\${*: -1}" = '#{pane_pid}' ]; then
-  printf '%s\n' '$pid'
+  cat "$CASE/shell.pid" 2>/dev/null
 fi
 exit 0
 EOF
-  chmod +x "$case_dir/fakebin/tmux"
+  cat > "$CASE/fakebin/treehouse" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$CASE/treehouse.log"
+EOF
+  chmod +x "$CASE/fakebin/tmux" "$CASE/fakebin/treehouse"
+}
 
-  rc=0
-  FM_TEARDOWN_TEST_PATH="$path_without_lsof" \
-    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+assert_regex() {  # <extended-regex> <file> <message>
+  grep -E -- "$1" "$2" >/dev/null || fail "$3"
+}
 
-  expect_code 0 "$rc" "lsof-absent-process-group-reap: teardown should succeed"
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -KILL "$pid" 2>/dev/null || true
-    fail "lsof-absent-process-group-reap: tmux process group survived teardown"
-  fi
-  assert_grep "reaping leaked worktree process group" "$case_dir/stderr" \
-    "lsof-absent-process-group-reap: teardown did not use the process-group fallback"
-  pass "missing lsof falls back to reaping the tmux pane process group"
+wait_program() {  # <name>; sets PROGRAM_PID
+  local tries=0
+  while [ ! -s "$CASE/keep.$1.pid" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 200 ] || fail "$(basename "$CASE"): stand-in $1 did not start"
+    sleep 0.05
+  done
+  PROGRAM_PID=$(cat "$CASE/keep.$1.pid")
+}
+
+start_user_program() {  # <folder> <name> [option...]; not below the task's terminal
+  ( cd "$1" && exec python3 "$STANDIN" "$CASE/keep" --name "$2" "${@:3}" ) &
+  wait_program "$2"
+}
+
+# The task's terminal, with programs its shell starts. In the command, run is
+# the stand-in with this case's keep file, C the case directory and S the
+# stand-in. The terminal stays until the keep file is gone or $C/terminal-end
+# exists.
+start_task_terminal() {  # <command>
+  local command
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  printf -v command 'C=%q; S=%q; echo $$ > "$C/shell.pid"; run() { exec python3 "$S" "$C/keep" "$@"; }; %s
+    cd /; while [ -e "$C/keep" ] && [ ! -e "$C/terminal-end" ]; do sleep 0.05; done' \
+    "$CASE" "$STANDIN" "$1"
+  ( cd "$CASE" && exec python3 "$STANDIN" "$CASE/keep" --name terminal --terminal "$command" ) &
+  wait_program terminal
+}
+
+program_lives() {  # <name>
+  wait_program "$1"
+  case "$(ps -o stat= -p "$PROGRAM_PID" 2>/dev/null)" in ''|Z*) return 1 ;; esac
+}
+
+end_programs() {
+  rm -f "$CASE/keep"
+  wait
+}
+
+run_programs_teardown() {  # [option...]; sets RC
+  RC=0
+  run_teardown "$CASE" "$@" > "$CASE/stdout" 2> "$CASE/stderr" || RC=$?
+}
+
+assert_nothing_changed() {  # <label>
+  expect_code 1 "$RC" "$1: teardown should refuse: $(cat "$CASE/stderr")"
+  assert_grep "nothing was stopped or changed" "$CASE/stderr" "$1: the first refusal"
+  assert_present "$CASE/state/task-x1.meta" "$1: the task record is gone"
+  assert_absent "$CASE/treehouse.log" "$1: treehouse was called"
+  assert_absent "$CASE/nm-abort.log" "$1: the run was aborted"
+  assert_no_grep kill-window "$CASE/tmux.log" "$1: the terminal was closed"
+  assert_equals "$(git -C "$CASE/wt" symbolic-ref --short HEAD)" fm/task-x1 "$1: the branch"
+}
+
+test_a_users_program_in_the_worktree_is_spared_and_named() {
+  local label head force
+  for force in '' --force; do
+    label="users-program${force}"
+    make_programs_case "$label"
+    head=$(git -C "$CASE/wt" rev-parse HEAD)
+    # shellcheck disable=SC2016 # the stand-in terminal's shell expands it
+    start_task_terminal 'cd "$C/wt"; run --name own &'
+    wait_program own
+    ln -s "$(command -v python3)" "$CASE/"$'fox\nREFUSED: x'
+    ( cd "$CASE/wt" && exec "$CASE/"$'fox\nREFUSED: x' "$STANDIN" "$CASE/keep" \
+      --name browser --display "$CASE/.X11-unix/X77" ) &
+    wait_program browser
+    FM_FAKE_AXI_STATUS="$(parked_axi_status_toon fm/task-x1 "$head")" \
+    FM_FAKE_NM_ABORT_LOG="$CASE/nm-abort.log" \
+      run_programs_teardown ${force:+"$force"}
+    assert_nothing_changed "$label"
+    program_lives own || fail "$label: a program of the task was stopped beside a refusal"
+    program_lives browser || fail "$label: the user's program was stopped"
+    assert_grep "process $PROGRAM_PID, " "$CASE/stderr" "$label: the program is not named"
+    assert_grep "display connected" "$CASE/stderr" "$label: the display is not named"
+    assert_equals "$(grep -c '^REFUSED' "$CASE/stderr")" 1 "$label: a name wrote a line of its own"
+    assert_no_grep "treehouse return" "$CASE/stderr" "$label: the message shows the way around"
+    end_programs
+  done
+  pass "a program that is not the task's gets no signal, is named, and stops the cleanup before any change"
+}
+
+test_the_tasks_own_leftovers_are_stopped_before_the_return() {
+  local head name
+  make_programs_case own-leftovers
+  head=$(git -C "$CASE/wt" rev-parse HEAD)
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  start_task_terminal 'cd "$C/wt"; run --name plain & run --name stubborn --ignore-term &
+    setsid sh -c '\''cd "$1/tasktmp"; python3 "$2" "$1/keep" --name server --listen & wait'\'' tool "$C" "$S" &'
+  for name in plain stubborn server; do wait_program "$name"; done
+  cat > "$CASE/fakebin/treehouse" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$CASE/treehouse.log"
+[ ! -s "$CASE/nm-abort.log" ] || echo run-aborted >> "$CASE/order.log"
+for name in plain stubborn server; do
+  case "\$(ps -o stat= -p "\$(cat "$CASE/keep.\$name.pid")")" in
+    ''|Z*) echo "\$name-ended" >> "$CASE/order.log" ;;
+  esac
+done
+EOF
+  FM_FAKE_AXI_STATUS="$(parked_axi_status_toon fm/task-x1 "$head")" \
+  FM_FAKE_NM_ABORT_LOG="$CASE/nm-abort.log" \
+    run_programs_teardown
+  expect_code 0 "$RC" "own-leftovers: teardown should succeed: $(cat "$CASE/stderr")"
+  assert_equals "$(cat "$CASE/order.log")" $'run-aborted\nplain-ended\nstubborn-ended\nserver-ended' \
+    "own-leftovers: the run and every program end before the return"
+  assert_absent "$CASE/state/task-x1.meta" "own-leftovers: the task record stayed"
+  end_programs
+  pass "the task's own leftovers, one that ignores TERM and a background server included, end before the return"
+}
+
+test_without_lsof_only_programs_in_the_folder_are_stopped() {
+  local path
+  make_programs_case no-lsof
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  start_task_terminal 'cd "$C/wt"; run --name own & cd "$C"; run --name elsewhere &'
+  wait_program own
+  wait_program elsewhere
+  path=$(make_path_without_lsof "$CASE")
+  ln -s "$(command -v ss)" "$path/ss"
+  FM_TEARDOWN_TEST_PATH="$path" run_programs_teardown
+  expect_code 0 "$RC" "no-lsof: teardown should succeed: $(cat "$CASE/stderr")"
+  ! program_lives own || fail "no-lsof: the task's leftover survived"
+  program_lives elsewhere || fail "no-lsof: a program outside the folder was stopped with its group"
+  end_programs
+  pass "without lsof the folder is read from /proc and no process group is signalled"
+}
+
+test_an_unreadable_sign_refuses_before_any_change() {
+  make_programs_case unreadable-sign
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  start_task_terminal 'cd "$C/wt"; run --name own &'
+  wait_program own
+  printf '#!/bin/sh\nexit 1\n' > "$CASE/fakebin/ss"
+  chmod +x "$CASE/fakebin/ss"
+  run_programs_teardown
+  assert_nothing_changed unreadable-sign
+  assert_grep "its connections cannot be read" "$CASE/stderr" "unreadable-sign: the reason"
+  program_lives own || fail "unreadable-sign: the program was stopped"
+  end_programs
+  pass "a sign that cannot be read refuses before any change"
+}
+
+test_a_detached_server_of_the_task_is_spared() {
+  make_programs_case detached-server
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  start_task_terminal 'cd "$C/wt"; setsid python3 "$S" "$C/keep" --name server --listen &'
+  wait_program server
+  run_programs_teardown
+  assert_nothing_changed detached-server
+  assert_grep "a server that was detached on purpose" "$CASE/stderr" "detached-server: the reason"
+  program_lives server || fail "detached-server: the server was stopped"
+  end_programs
+  pass "a detached server is spared even below the task's own terminal"
+}
+
+test_a_program_that_opens_a_display_after_the_first_look_is_spared() {
+  make_programs_case late-display
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  start_task_terminal 'cd "$C/wt"; run --name own & run --name browser --display "$C/.X11-unix/X77" --display-when "$C/open" &'
+  wait_program own
+  wait_program browser
+  # The run is read between the first look and the first signal.
+  cat > "$CASE/fakebin/no-mistakes" <<EOF
+#!/usr/bin/env bash
+: > "$CASE/open"
+sleep 1
+EOF
+  run_programs_teardown
+  expect_code 1 "$RC" "late-display: teardown should refuse"
+  assert_present "$CASE/open" "late-display: the fixture did not reach the moment between look and signal"
+  assert_grep "stopped before: none" "$CASE/stderr" "late-display: the late refusal"
+  assert_no_grep "nothing was stopped" "$CASE/stderr" "late-display: a late refusal claims the first look"
+  program_lives own || fail "late-display: a program of the task was stopped beside a refusal"
+  program_lives browser || fail "late-display: the program on a display was stopped"
+  assert_absent "$CASE/treehouse.log" "late-display: treehouse was called"
+  end_programs
+  pass "the signs are read again right before the signal"
+}
+
+test_a_program_that_enters_after_term_is_spared_and_a_rerun_completes() {
+  local first
+  make_programs_case enters-after-term
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  start_task_terminal 'cd "$C/wt"; run --name first --successor second &'
+  wait_program first
+  first=$PROGRAM_PID
+  run_programs_teardown
+  expect_code 1 "$RC" "enters-after-term: teardown should refuse"
+  program_lives second || fail "enters-after-term: the program that came after TERM was stopped"
+  assert_grep "process $PROGRAM_PID, " "$CASE/stderr" "enters-after-term: it is not named"
+  assert_regex "stopped before: .*process $first\." "$CASE/stderr" "enters-after-term: what was stopped"
+  assert_no_grep "nothing was stopped" "$CASE/stderr" "enters-after-term: a wrong claim"
+  assert_absent "$CASE/treehouse.log" "enters-after-term: treehouse was called"
+  assert_present "$CASE/state/task-x1.meta" "enters-after-term: the record is gone"
+  end_programs
+  run_programs_teardown
+  expect_code 0 "$RC" "enters-after-term: a rerun with empty folders and no terminal: $(cat "$CASE/stderr")"
+  pass "a program that enters after TERM gets nothing, and a rerun completes once it is gone"
+}
+
+test_the_service_manager_is_no_terminal() {
+  make_programs_case service-manager
+  start_user_program "$CASE/wt" orphan --orphan
+  ps -o ppid= -p "$PROGRAM_PID" | tr -d ' ' > "$CASE/shell.pid"
+  run_programs_teardown
+  assert_nothing_changed service-manager
+  program_lives orphan || fail "service-manager: a program without a parent was stopped"
+  end_programs
+  pass "a terminal process that is the service manager makes nothing the task's own"
+}
+
+test_a_program_that_enters_between_two_returns_stops_the_retry() {
+  make_programs_case enters-between-returns
+  cat > "$CASE/fakebin/treehouse" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$CASE/treehouse.log"
+( cd "$CASE/wt" && exec python3 "$STANDIN" "$CASE/keep" --name late ) > /dev/null 2>&1 &
+while [ ! -s "$CASE/keep.late.pid" ]; do sleep 0.05; done
+echo "fatal: Unable to create '$CASE/project/.git/worktrees/wt/index.lock': File exists." >&2
+exit 1
+EOF
+  FM_TREEHOUSE_RETURN_LOCK_RETRY_WAIT_SECS=0 run_programs_teardown
+  expect_code 1 "$RC" "enters-between-returns: teardown should refuse"
+  assert_equals "$(grep -c return "$CASE/treehouse.log")" 1 "enters-between-returns: it returned again"
+  program_lives late || fail "enters-between-returns: the program was stopped"
+  assert_regex "process $PROGRAM_PID, .*still in the folder" "$CASE/stderr" "enters-between-returns: the name"
+  end_programs
+  pass "every retry of the return needs an empty folder again"
+}
+
+test_a_herdr_task_keeps_its_snapshot_over_the_close() {
+  make_programs_case herdr-snapshot
+  configure_flat_herdr_teardown_case "$CASE"
+  mv "$CASE/fakebin/herdr" "$CASE/fakebin/herdr-flat"
+  cat > "$CASE/fakebin/herdr" <<EOF
+#!/usr/bin/env bash
+case "\${1:-} \${2:-}" in
+  "pane process-info")
+    printf '{"result":{"type":"pane_process_info","process_info":{"pane_id":"wG:pQ","shell_pid":%s}}}\n' "\$(cat "$CASE/shell.pid")"
+    exit 0 ;;
+  "pane close")
+    : > "$CASE/terminal-end"
+    while [ -n "\$(ps -o pid= -p "\$(cat "$CASE/shell.pid")")" ]; do sleep 0.05; done ;;
+esac
+exec "$CASE/fakebin/herdr-flat" "\$@"
+EOF
+  chmod +x "$CASE/fakebin/herdr"
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  start_task_terminal 'cd "$C/wt"; setsid python3 "$S" "$C/keep" --name survivor &'
+  wait_program survivor
+  FM_FAKE_HERDR_LOG="$CASE/herdr.log" FM_FAKE_HERDR_CLOSED="$CASE/closed" run_programs_teardown
+  expect_code 0 "$RC" "herdr-snapshot: teardown should succeed: $(cat "$CASE/stderr")"
+  assert_present "$CASE/terminal-end" "herdr-snapshot: the pane was not closed"
+  ! program_lives survivor || fail "herdr-snapshot: the survivor of the pane was not stopped"
+  assert_present "$CASE/treehouse.log" "herdr-snapshot: the copy was not returned"
+  end_programs
+  pass "a program of a Herdr task that outlives its pane is still known as the task's"
+}
+
+test_a_slot_that_belongs_to_another_task_is_not_looked_at() {
+  local slot
+  make_programs_case slot-reassigned
+  slot="$CASE/pool/1/copy"
+  mkdir -p "$CASE/pool/1"
+  echo '{}' > "$CASE/pool/treehouse-state.json"
+  git -C "$CASE/project" worktree move "$CASE/wt" "$slot"
+  sed -i.old "s|^worktree=.*|worktree=$slot|" "$CASE/state/task-x1.meta"
+  rm -f "$CASE/state/task-x1.meta.old"
+  printf 'task=%s\nhome=%s\n' other-task "$CASE" > "$CASE/pool/1/.fm-slot-owner"
+  start_user_program "$slot" next --display "$CASE/.X11-unix/X77"
+  run_programs_teardown
+  expect_code 0 "$RC" "slot-reassigned: teardown should succeed: $(cat "$CASE/stderr")"
+  assert_grep "was reassigned to task other-task" "$CASE/stderr" "slot-reassigned: the fixture did not reassign the slot"
+  assert_no_grep "process $PROGRAM_PID" "$CASE/stderr" "slot-reassigned: another task's program is named"
+  program_lives next || fail "slot-reassigned: another task's program was stopped"
+  assert_absent "$CASE/treehouse.log" "slot-reassigned: another task's slot was returned"
+  end_programs
+  pass "a slot that already belongs to another task is neither looked at nor returned"
 }
 
 test_lsof_error_refuses_before_removal() {
@@ -5487,164 +5711,12 @@ EOF
   run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
 
   expect_code 1 "$rc" "lsof-error-refusal: teardown should refuse"
-  assert_grep "REFUSED: cannot determine leaked processes under $case_dir/wt for task-x1 (lsof failed)" "$case_dir/stderr" \
+  assert_grep "cannot determine which programs run in $case_dir/wt" "$case_dir/stderr" \
     "lsof-error-refusal: teardown did not explain the lsof refusal"
   assert_present "$case_dir/wt" "lsof-error-refusal: teardown removed the worktree"
   assert_present "$case_dir/state/task-x1.meta" "lsof-error-refusal: teardown removed task metadata"
   assert_absent "$case_dir/treehouse.log" "lsof-error-refusal: teardown returned the worktree"
   pass "an erroring lsof scan refuses teardown and preserves the task"
-}
-
-test_reused_pid_identity_is_not_force_killed() {
-  local case_dir rc pid
-  case_dir=$(make_case reused-pid-identity)
-  write_meta "$case_dir" no-mistakes ship
-  land_shippable_commit "$case_dir"
-
-  perl -e '$SIG{TERM} = "IGNORE"; sleep 300' &
-  pid=$!
-  disown
-  sleep 0.2
-  cat > "$case_dir/fakebin/lsof" <<EOF
-#!/usr/bin/env bash
-count=0
-[ ! -f '$case_dir/lsof-count' ] || count=\$(cat '$case_dir/lsof-count')
-count=\$((count + 1))
-printf '%s\n' "\$count" > '$case_dir/lsof-count'
-if [ "\$count" -le 3 ]; then printf 'p%s\nfcwd\nn%s\n' '$pid' '$case_dir/wt'; fi
-EOF
-  cat > "$case_dir/fakebin/ps" <<'SH'
-#!/usr/bin/env bash
-if [ "${1:-}" = -p ] && [ "${2:-}" = "${FM_FAKE_REUSED_PID:-}" ] \
-   && [ "${3:-}" = -o ] && [ "${4:-}" = lstart= ]; then
-  count=0
-  [ ! -f "$FM_FAKE_PS_COUNT" ] || count=$(cat "$FM_FAKE_PS_COUNT")
-  count=$((count + 1))
-  printf '%s\n' "$count" > "$FM_FAKE_PS_COUNT"
-  if [ "$count" -le 2 ]; then printf 'Tue Aug  4 10:00:00 2026\n'
-  else printf 'Tue Aug  4 10:00:01 2026\n'; fi
-  exit 0
-fi
-exec "$REAL_PS_FOR_TEST" "$@"
-SH
-  chmod +x "$case_dir/fakebin/lsof" "$case_dir/fakebin/ps"
-
-  rc=0
-  FM_PROC_ROOT_OVERRIDE="$case_dir/no-proc" \
-  FM_FAKE_REUSED_PID="$pid" FM_FAKE_PS_COUNT="$case_dir/ps-count" \
-    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-
-  expect_code 0 "$rc" "reused-pid-identity: teardown should skip the replacement process"
-  if ! kill -0 "$pid" 2>/dev/null; then
-    fail "reused-pid-identity: teardown force-killed a process whose start time changed"
-  fi
-  kill -KILL "$pid" 2>/dev/null || true
-  pass "a reused pid with a different start time is never force-killed"
-}
-
-test_exec_changed_process_is_still_reaped() {
-  local case_dir rc pid marker done_flag survived=0
-  case_dir=$(make_case exec-changed-process)
-  write_meta "$case_dir" no-mistakes ship
-  land_shippable_commit "$case_dir"
-  marker="$case_dir/exec-now"
-  done_flag="$case_dir/exec-done"
-
-  ( cd "$case_dir/wt" && exec perl -e '
-      my ($marker, $done) = @ARGV;
-      until (-e $marker) { select undef, undef, undef, 0.01; }
-      open my $fh, ">", $done or die "open";
-      close $fh;
-      exec "perl", "-e", '\''$SIG{TERM} = "IGNORE"; sleep 300'\'';
-    ' "$marker" "$done_flag" ) &
-  pid=$!
-  disown
-  sleep 0.2
-  cat > "$case_dir/fakebin/ps" <<'SH'
-#!/usr/bin/env bash
-if [ "${1:-}" = -p ] && [ "${2:-}" = "${FM_FAKE_EXEC_PID:-}" ] \
-   && [ "${3:-}" = -o ] && [ "${4:-}" = lstart= ]; then
-  out=$("$REAL_PS_FOR_TEST" "$@") || exit $?
-  [ -e "$FM_FAKE_EXEC_MARKER" ] || : > "$FM_FAKE_EXEC_MARKER"
-  printf '%s\n' "$out"
-  exit 0
-fi
-exec "$REAL_PS_FOR_TEST" "$@"
-SH
-  cat > "$case_dir/fakebin/lsof" <<'SH'
-#!/usr/bin/env bash
-count=0
-[ ! -f "$FM_FAKE_LSOF_COUNT" ] || count=$(cat "$FM_FAKE_LSOF_COUNT")
-count=$((count + 1))
-printf '%s\n' "$count" > "$FM_FAKE_LSOF_COUNT"
-if [ "$count" -eq 2 ]; then
-  i=0
-  while [ "$i" -lt 100 ]; do
-    [ ! -e "$FM_FAKE_EXEC_DONE" ] || break
-    sleep 0.01
-    i=$((i + 1))
-  done
-fi
-exec "$REAL_LSOF_FOR_TEST" "$@"
-SH
-  chmod +x "$case_dir/fakebin/ps" "$case_dir/fakebin/lsof"
-
-  rc=0
-  FM_PROC_ROOT_OVERRIDE="$case_dir/no-proc" \
-  FM_FAKE_EXEC_PID="$pid" FM_FAKE_EXEC_MARKER="$marker" \
-  FM_FAKE_EXEC_DONE="$done_flag" FM_FAKE_LSOF_COUNT="$case_dir/lsof-count" \
-    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-
-  if kill -0 "$pid" 2>/dev/null; then
-    survived=1
-    kill -KILL "$pid" 2>/dev/null || true
-  fi
-  expect_code 0 "$rc" "exec-changed-process: teardown should succeed"
-  [ "$survived" -eq 0 ] || fail "exec-changed-process: exec-changed leaked process survived teardown"
-  pass "an exec change preserves birth identity and the process is reaped"
-}
-
-test_process_spawned_during_grace_is_reaped_on_later_pass() {
-  local case_dir rc pid child_file child_pid="" parent_survived=0 child_survived=0
-  case_dir=$(make_case grace-spawn-convergence)
-  write_meta "$case_dir" no-mistakes ship
-  land_shippable_commit "$case_dir"
-  child_file="$case_dir/child.pid"
-
-  ( cd "$case_dir/wt" && exec perl -e '
-      my $file = shift;
-      $SIG{TERM} = sub {
-        my $child = fork();
-        die "fork" unless defined $child;
-        if (!$child) { exec "sleep", "300"; }
-        open my $fh, ">", $file or die "open";
-        print {$fh} "$child\n";
-        close $fh;
-        exit 0;
-      };
-      sleep 300;
-    ' "$child_file" ) &
-  pid=$!
-  disown
-  sleep 0.2
-
-  rc=0
-  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-
-  if [ -f "$child_file" ]; then child_pid=$(cat "$child_file"); fi
-  if [ -n "$child_pid" ] && kill -0 "$child_pid" 2>/dev/null; then
-    child_survived=1
-    fm_test_signal_try KILL --identity "$child_pid" || true
-  fi
-  if kill -0 "$pid" 2>/dev/null; then
-    parent_survived=1
-    kill -KILL "$pid" 2>/dev/null || true
-  fi
-  expect_code 0 "$rc" "grace-spawn-convergence: teardown should converge"
-  assert_present "$child_file" "grace-spawn-convergence: TERM handler did not spawn a child"
-  [ "$child_survived" -eq 0 ] || fail "grace-spawn-convergence: spawned child survived"
-  [ "$parent_survived" -eq 0 ] || fail "grace-spawn-convergence: original process survived"
-  pass "a process spawned during grace is reaped on a later pass"
 }
 
 test_persistent_scan_refuses_after_bounded_retries() {
@@ -5673,11 +5745,11 @@ SH
     run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
 
   expect_code 1 "$rc" "persistent-reap-refusal: teardown should refuse"
-  assert_grep "remain after 3 reap attempts" "$case_dir/stderr" \
-    "persistent-reap-refusal: teardown did not report bounded non-convergence"
+  assert_regex "99999999, .*still in the folder" "$case_dir/stderr" \
+    "persistent-reap-refusal: teardown did not name the program that stays"
   assert_present "$case_dir/wt" "persistent-reap-refusal: teardown removed the worktree"
   assert_present "$case_dir/state/task-x1.meta" "persistent-reap-refusal: teardown removed task metadata"
-  pass "persistent leaked processes refuse teardown after bounded retries"
+  pass "a program that stays in the folder refuses teardown after a bounded wait"
 }
 
 test_process_exit_during_identity_lookup_does_not_refuse() {
@@ -5719,48 +5791,6 @@ EOF
   ! grep -q REFUSED "$case_dir/stderr" || \
     fail "identity-exit-convergence: a disappeared process caused teardown refusal"
   pass "a process exiting during identity lookup does not block teardown"
-}
-
-test_run_abort_precedes_process_reap_precedes_worktree_removal() {
-  local case_dir rc head pid abort_log
-  case_dir=$(make_case abort-then-reap-then-remove-order)
-  write_meta "$case_dir" no-mistakes ship
-  land_shippable_commit "$case_dir"
-  head=$(git -C "$case_dir/wt" rev-parse HEAD)
-  abort_log="$case_dir/nm-abort.log"
-
-  ( cd "$case_dir/wt" && exec sleep 300 ) &
-  pid=$!
-  disown
-  sleep 0.3
-  kill -0 "$pid" 2>/dev/null || fail "abort-then-reap-then-remove-order: setup sleeper did not start"
-
-  # A treehouse fake that snapshots, at the exact moment the destructive
-  # worktree return runs, whether the run was already aborted and whether the
-  # leaked process was already reaped - direct causal proof of ordering from
-  # real observed state, not a source-text or line-number correlation.
-  cat > "$case_dir/fakebin/treehouse" <<EOF
-#!/usr/bin/env bash
-if [ -s "$abort_log" ]; then echo "abort-already-happened" >> "$case_dir/order.log"; fi
-if ! kill -0 $pid 2>/dev/null; then echo "reap-already-happened" >> "$case_dir/order.log"; fi
-exit 0
-EOF
-  chmod +x "$case_dir/fakebin/treehouse"
-
-  rc=0
-  FM_FAKE_AXI_STATUS="$(parked_axi_status_toon fm/task-x1 "$head")" \
-  FM_FAKE_NM_ABORT_LOG="$abort_log" \
-    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-  expect_code 0 "$rc" "abort-then-reap-then-remove-order: teardown should still succeed"
-  kill -0 "$pid" 2>/dev/null && { kill -KILL "$pid" 2>/dev/null || true; }
-
-  assert_present "$case_dir/order.log" \
-    "abort-then-reap-then-remove-order: the destructive worktree return was never invoked"
-  assert_grep "abort-already-happened" "$case_dir/order.log" \
-    "abort-then-reap-then-remove-order: the run was not yet aborted when the worktree return ran"
-  assert_grep "reap-already-happened" "$case_dir/order.log" \
-    "abort-then-reap-then-remove-order: the leaked process was not yet reaped when the worktree return ran"
-  pass "the run abort and the leaked-process reap both complete before the destructive worktree return"
 }
 
 # Copy the public teardown script tree, then drop or blank one required file.
@@ -6469,6 +6499,11 @@ test_work_written_at_reap_boundary_is_preserved() {
       fi
       cat > "$case_dir/fakebin/lsof" <<'SH'
 #!/usr/bin/env bash
+# The first look comes before anything is changed; the second one is the reaper's.
+if [ ! -e "$FM_REAP_CASE/first-look" ]; then
+  : > "$FM_REAP_CASE/first-look"
+  exit 0
+fi
 if [ ! -e "$FM_REAP_CASE/reap-boundary" ]; then
   : > "$FM_REAP_CASE/reap-boundary"
   case "$FM_REAP_CHANGE" in
@@ -6516,7 +6551,7 @@ SH
           expect_code 1 "$rc" "$backend/$change: late work must refuse teardown"
           assert_grep REFUSED "$case_dir/stderr" "$backend/$change: refusal missing"
           if [ "$change" = reap-refusal ]; then
-            assert_grep 'lsof failed' "$case_dir/stderr" "$backend/$change: reaper refusal missing"
+            assert_grep 'cannot determine which programs run' "$case_dir/stderr" "$backend/$change: reaper refusal missing"
           fi
           assert_absent "$case_dir/removal.log" "$backend/$change: returned or removed late work"
           [ "$(git -C "$case_dir/wt" symbolic-ref --short HEAD)" = fm/task-x1 ] \
@@ -6719,13 +6754,17 @@ test_empty_status_after_abort_refuses_unconfirmed
 test_not_found_status_after_abort_confirms_completion
 test_another_branchs_parked_run_is_never_touched
 test_own_autonomous_run_is_left_alone
-test_leaked_worktree_process_is_reaped
-test_leaked_tasktmp_process_is_reaped
-test_lsof_absent_reaps_tmux_process_group
 test_lsof_error_refuses_before_removal
-test_reused_pid_identity_is_not_force_killed
-test_exec_changed_process_is_still_reaped
-test_process_spawned_during_grace_is_reaped_on_later_pass
+test_a_users_program_in_the_worktree_is_spared_and_named
+test_the_tasks_own_leftovers_are_stopped_before_the_return
+test_without_lsof_only_programs_in_the_folder_are_stopped
+test_an_unreadable_sign_refuses_before_any_change
+test_a_detached_server_of_the_task_is_spared
+test_a_program_that_opens_a_display_after_the_first_look_is_spared
+test_a_program_that_enters_after_term_is_spared_and_a_rerun_completes
+test_the_service_manager_is_no_terminal
+test_a_program_that_enters_between_two_returns_stops_the_retry
+test_a_herdr_task_keeps_its_snapshot_over_the_close
+test_a_slot_that_belongs_to_another_task_is_not_looked_at
 test_persistent_scan_refuses_after_bounded_retries
 test_process_exit_during_identity_lookup_does_not_refuse
-test_run_abort_precedes_process_reap_precedes_worktree_removal
