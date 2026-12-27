@@ -11,6 +11,10 @@
 # default output stays the same two words for every project, bound or not.
 # With --pr it prints one word: the project's registered PR-text posture,
 # auto|manual, "auto" when the project registers none.
+# --registered <name> prints nothing and tells by its exit code whether the
+# registry has a row for that name: 0 with one, 1 without, 2 when the registry is
+# missing or cannot be read. Without a name it prints the registered names, one
+# per line. It judges no posture, so a row that the other forms refuse counts.
 #
 # MECHANICAL CONSUMERS ONLY. This answers "what posture did the captain register
 # for this project", never "how does this task ship". A task's delivery mode,
@@ -23,7 +27,8 @@
 # and --forge for bin/fm-spawn.sh's forge agreement and yolo refusal and for
 # bin/fm-promote.sh, which takes the forge binding from here because it is a
 # project fact rather than a task choice. --pr is read the same way by
-# bin/fm-spawn.sh's PR-text agreement and by bin/fm-promote.sh.
+# bin/fm-spawn.sh's PR-text agreement and by bin/fm-promote.sh. --registered is
+# for bin/fm-pr-merge.sh --no-task.
 #
 # Registry line format (data/projects.md):
 #   - <name> - <desc> (added <date>)                                 -> no-mistakes off fm/  (legacy default)
@@ -129,6 +134,7 @@
 # every path that reads the forge binding (default, --forge, and spawn's
 # forge-agreement check) still refuses.
 # Usage: fm-project-mode.sh [--raw|--branch-prefix|--forge|--pr] <project-name>
+#        fm-project-mode.sh --registered [<project-name>]
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -140,12 +146,25 @@ RAW=0
 BRANCH_PREFIX_QUERY=0
 WANT_FORGE=0
 WANT_PR=0
+WANT_REGISTERED=0
 case "${1:-}" in
   --raw) RAW=1; shift ;;
   --branch-prefix) BRANCH_PREFIX_QUERY=1; shift ;;
   --forge) WANT_FORGE=1; shift ;;
   --pr) WANT_PR=1; shift ;;
+  --registered) WANT_REGISTERED=1; shift ;;
 esac
+if [ "$WANT_REGISTERED" -eq 1 ]; then
+  if [ ! -f "$REG" ] || [ ! -r "$REG" ]; then
+    echo "error: the project registry $REG is missing or cannot be read" >&2
+    exit 2
+  fi
+  if [ "$#" -eq 0 ]; then
+    # A name ends where the format above says: at the first " [" or " - ".
+    awk 'sub(/^- /, "") { sub(/ (\[|- ).*/, ""); if ($0 != "") print }' "$REG"
+    exit
+  fi
+fi
 NAME=${1:?usage: fm-project-mode.sh [--raw|--branch-prefix|--forge|--pr] <project-name>}
 
 if [ ! -f "$REG" ]; then
@@ -220,6 +239,11 @@ parsed=$(awk -v n="$NAME" '
     print "posture", mode, yolo, forge, pr, branch; exit
   }
 ' "$REG")
+
+if [ "$WANT_REGISTERED" -eq 1 ]; then
+  [ -n "$parsed" ] || exit 1
+  exit 0
+fi
 
 if [ -z "$parsed" ]; then
   echo "warn: project \"$NAME\" not in registry; defaulting to no-mistakes off" >&2
