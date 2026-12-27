@@ -5440,8 +5440,35 @@ program_lives() {  # <name>
 }
 
 end_programs() {
+  local tries=0
   rm -f "$CASE/keep"
+  while [ -n "$(jobs -pr)" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 600 ] || fail "$(basename "$CASE"): a program of the case did not end"
+    sleep 0.1
+  done
   wait
+}
+
+# Runs each case in a subshell of its own and goes on after a failed one, so one
+# run shows every fault. A case that ends early leaves no keep file, which ends
+# its stand-ins; the registries of tests/lib.sh end the rest with the suite.
+# Older cases leave errexit on; it is off in here.
+run_each_alone() {  # <case>...
+  local name rc failed=0
+  for name in "$@"; do
+    rc=0
+    CASE=
+    (
+      set +e
+      trap '[ -z "$CASE" ] || rm -f "$CASE/keep"' EXIT
+      "$name"
+    ) || rc=$?
+    [ "$rc" != 0 ] || continue
+    printf 'not ok - %s ended with status %s\n' "$name" "$rc" >&2
+    failed=1
+  done
+  return "$failed"
 }
 
 run_programs_teardown() {  # [option...]; sets RC
@@ -5730,6 +5757,7 @@ start_listener() {  # <home> <bin> <command...>; a real listener of that home
 
 start_mate_loop() {  # [ignore-term]; sets LOOP_PID
   local tries=0
+  fm_test_track_watcher_state "$MATE_HOME/state"
   # A signal that is ignored when a shell starts stays ignored in it.
   ( [ -z "${1:-}" ] || trap '' TERM
     cd "$MATE_HOME" && exec env -u FM_STATE_OVERRIDE FM_HOME="$MATE_HOME" FM_POLL=1 \
@@ -6994,25 +7022,27 @@ test_not_found_status_after_abort_confirms_completion
 test_another_branchs_parked_run_is_never_touched
 test_own_autonomous_run_is_left_alone
 test_lsof_error_refuses_before_removal
-test_a_users_program_in_the_worktree_is_spared_and_named
-test_the_tasks_own_leftovers_are_stopped_before_the_return
-test_without_lsof_only_programs_in_the_folder_are_stopped
-test_an_unreadable_sign_refuses_before_any_change
-test_a_detached_server_of_the_task_is_spared
-test_a_program_that_opens_a_display_after_the_first_look_is_spared
-test_a_program_that_enters_after_term_is_spared_and_a_rerun_completes
-test_the_service_manager_is_no_terminal
-test_a_program_that_enters_between_two_returns_stops_the_retry
-test_a_herdr_task_keeps_its_snapshot_over_the_close
-test_a_slot_that_belongs_to_another_task_is_not_looked_at
-test_a_childs_own_survivor_does_not_stop_the_retirement
-test_a_foreign_program_in_a_childs_folder_refuses_before_the_first_child
-test_a_childs_folder_in_use_is_never_deleted_after_a_failed_return
-test_a_home_with_its_loop_and_its_listener_retires
-test_a_detached_server_below_a_listener_refuses_before_any_change
-test_the_home_that_cleans_up_keeps_its_loop_and_its_listener
-test_a_loop_that_ignores_term_ends_in_the_late_refusal
-test_a_link_in_place_of_the_loops_script_refuses_before_any_change
-test_force_does_not_pass_a_mates_terminal_that_stays_open
 test_persistent_scan_refuses_after_bounded_retries
 test_process_exit_during_identity_lookup_does_not_refuse
+
+run_each_alone \
+  test_a_users_program_in_the_worktree_is_spared_and_named \
+  test_the_tasks_own_leftovers_are_stopped_before_the_return \
+  test_without_lsof_only_programs_in_the_folder_are_stopped \
+  test_an_unreadable_sign_refuses_before_any_change \
+  test_a_detached_server_of_the_task_is_spared \
+  test_a_program_that_opens_a_display_after_the_first_look_is_spared \
+  test_a_program_that_enters_after_term_is_spared_and_a_rerun_completes \
+  test_the_service_manager_is_no_terminal \
+  test_a_program_that_enters_between_two_returns_stops_the_retry \
+  test_a_herdr_task_keeps_its_snapshot_over_the_close \
+  test_a_slot_that_belongs_to_another_task_is_not_looked_at \
+  test_a_childs_own_survivor_does_not_stop_the_retirement \
+  test_a_foreign_program_in_a_childs_folder_refuses_before_the_first_child \
+  test_a_childs_folder_in_use_is_never_deleted_after_a_failed_return \
+  test_a_home_with_its_loop_and_its_listener_retires \
+  test_a_detached_server_below_a_listener_refuses_before_any_change \
+  test_the_home_that_cleans_up_keeps_its_loop_and_its_listener \
+  test_a_loop_that_ignores_term_ends_in_the_late_refusal \
+  test_a_link_in_place_of_the_loops_script_refuses_before_any_change \
+  test_force_does_not_pass_a_mates_terminal_that_stays_open || exit 1
