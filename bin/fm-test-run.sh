@@ -411,7 +411,7 @@ family_for_basename() {
       ;;
     fm-check-unregister.test.sh|fm-park.test.sh|fm-pipeline-spend.test.sh|fm-pr-check-security.test.sh|\
     fm-pr-health.test.sh|fm-pr-merge.test.sh|fm-pr-merge-top-home.test.sh|\
-    fm-pr-reviewers.test.sh|fm-pr-state.test.sh|\
+    fm-pr-reviewers.test.sh|fm-pr-state.test.sh|fm-watches.test.sh|\
     fm-review-diff.test.sh|fm-teardown.test.sh|fm-x-mode.test.sh)
       printf '%s\n' pr-forge
       ;;
@@ -893,6 +893,7 @@ tests/fm-polytoken-harness.test.sh 27598
 tests/fm-polytoken-signals-live-e2e.test.sh 150
 tests/fm-pr-check-security.test.sh 690969
 tests/fm-pr-health.test.sh 75254
+tests/fm-pr-merge-top-home.test.sh 88934
 tests/fm-pr-reviewers.test.sh 343
 tests/fm-pr-state-live-e2e.test.sh 144
 tests/fm-pr-state.test.sh 813
@@ -1028,6 +1029,7 @@ tests/fm-watch-wedge-cap-live.test.sh 285
 tests/fm-watch-wedge-cap-unconfigured-parity.test.sh 52693
 tests/fm-watch-wedge-cap.test.sh 444608
 tests/fm-watcher-lock.test.sh 135373
+tests/fm-watches.test.sh 105684
 tests/fm-worker-account-live-e2e.test.sh 213
 tests/fm-worker-account.test.sh 95289
 EOF

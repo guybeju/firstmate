@@ -1911,7 +1911,8 @@ fm_firstmate_root_home() {
 # machine-local resource with <first-state>: <first-state> itself, then the local
 # root home and each local secondmate home registered below it, walked through
 # every data/secondmates.md breadth-first. Remote registry entries are skipped,
-# because their workers run on another machine.
+# because their workers run on another machine; FM_LOCAL_FIRSTMATE_SKIPPED lists
+# their ids.
 #
 # Sets FM_LOCAL_FIRSTMATE_STATES to that list, <first-state> first and without
 # duplicates however each directory is spelled. Returns 1 with
@@ -1919,11 +1920,12 @@ fm_firstmate_root_home() {
 # root, an unsafe or malformed registry, or an unavailable registered local
 # home - so a caller refuses rather than treating an unreadable home as one
 # with no tasks. Requires bin/fm-secondmate-registry-lib.sh to be sourced first.
-# shellcheck disable=SC2034 # FM_LOCAL_FIRSTMATE_ERROR is read by callers.
+# shellcheck disable=SC2034 # Both output globals are read by callers.
 fm_local_firstmate_state_dirs() {  # <first-state>
   local first=$1 root home reg line child known existing i=0
   local -a homes
   FM_LOCAL_FIRSTMATE_STATES=("$first")
+  FM_LOCAL_FIRSTMATE_SKIPPED=()
   FM_LOCAL_FIRSTMATE_ERROR=
   root=$(fm_firstmate_root_home "$FM_HOME") || {
     FM_LOCAL_FIRSTMATE_ERROR="cannot resolve the root Firstmate home"
@@ -1953,7 +1955,10 @@ fm_local_firstmate_state_dirs() {  # <first-state>
             FM_LOCAL_FIRSTMATE_ERROR="malformed local Firstmate registry entry in $reg"
             return 1
           }
-          [ "$SECONDMATE_REGISTRY_REMOTE" -eq 0 ] || continue
+          [ "$SECONDMATE_REGISTRY_REMOTE" -eq 0 ] || {
+            FM_LOCAL_FIRSTMATE_SKIPPED+=("$SECONDMATE_REGISTRY_ID")
+            continue
+          }
           child=$([ -d "$SECONDMATE_REGISTRY_HOME" ] &&
             CDPATH='' cd -- "$SECONDMATE_REGISTRY_HOME" 2>/dev/null && pwd -P) || {
             FM_LOCAL_FIRSTMATE_ERROR="registered local Firstmate home is unavailable: $SECONDMATE_REGISTRY_HOME"

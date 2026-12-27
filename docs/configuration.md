@@ -10,7 +10,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Firstmate's code, private files, or project location | [FM_HOME](#fm_home) and [operational home layout](#operational-home-layout-and-state) |
 | Task windows and worker tools | [Runtime backend](#runtime-backend-configbackend--fm_backend) and [harness support](#harness-support) |
 | Worker permissions, accounts, or environment | [Codex approval review](#codex-automatic-approval-review), [Claude permission mode](#claude-permission-mode-configclaude-permission-mode), [Codex permission mode](#codex-permission-mode-configcodex-permission-mode), [persistent managed-policy failover](#persistent-managed-policy-failover), [worker account pin](#worker-account-pin-configclaude-account-configpi-account), [several Claude accounts](#several-claude-accounts-configclaude-accounts), [worker tool exclusions](#worker-tool-exclusions-configcrew-exclude-tools), [worker launch environment](#worker-launch-environment-configlaunch-env-allowlist), and its [Orca environment source](#orca-environment-source-configlaunch-env-tmux-session) |
-| Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), and [stow guard](#stow-guard-configstow-guard) |
+| Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [standing watches](#standing-watches-datawatches), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), and [stow guard](#stow-guard-configstow-guard) |
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
@@ -1253,6 +1253,29 @@ Until then local files are the only memory owners.
 
 [`AGENTS.md`](../AGENTS.md) section 6 owns what a declaration changes about knowledge routing, and the internal [`stow` skill](../.agents/skills/stow/SKILL.md) owns how curation reads the declaration and protects tier-owned entries from pruning.
 The section counts toward the startup memory budget like the rest of its file, so keep it to the mapping rather than restating these rules.
+
+## Standing watches (data/watches/)
+
+A standing watch is a recorded condition that, once met, means something must be looked at again, for example "`.github/` on this branch changed".
+Each home keeps its own as `data/watches/<id>.json`, and `bin/fm-watches.sh` is the only writer; its header owns the commands, their flags, and who may run them.
+`bin/fm-watches-lib.sh` owns the record's format, its limits, and how paths are compared.
+The [`standing-watches` skill](../.agents/skills/standing-watches/SKILL.md) says when to record one and what to do with a hit.
+
+A watch has one or more triggers: changed `paths` on a branch, the `head` of one pull request, or a condition that a `person` reports.
+`bin/fm-watches.sh arm` writes `state/watches.check.sh` and binds it through the existing authenticated watcher-check mechanism, so no extra daemon or scheduler is installed; `disarm`, run by the session that keeps the home, removes it.
+The check compares new commits and open pull requests on github.com, only reads there, and records every match that was not cleared as an open hit.
+It prints a line for a new hit at once, and at most once an hour for the same watch, trigger, and kind of failure when it could not look or left work for its next run.
+Silence therefore means that it looked and found nothing new, or that it said within the last hour that it could not look.
+
+Each live watch keeps one backlog row held until its review date, and the open hits of a watch share one more row, which [`bin/fm-wait-relay.sh`](captain-hold-lifecycle.md) raises like any other parked row without a date.
+With `config/backlog-backend=manual` no row is written: the command or the check prints the row to add or close, and nothing raises a hit again after that one line.
+
+What this does not do:
+
+- It blocks no merge yet. A hit is a follow-up, and a pull request that touches a watched path can still be merged.
+- Nothing here stops a program that means to get past it: every home runs as the same user, and the refusals guard against mistakes.
+- The watches of a home on another machine are not seen here, and that home does not see these; `bin/fm-watches.sh list` names the remote homes it left out.
+- Only pull requests and branches on github.com can be watched so far.
 
 ## Startup memory budget (config/startup-memory-budget)
 
