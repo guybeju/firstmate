@@ -294,6 +294,44 @@ d/wayland-0" &'
   pass "a space or a line break in the folder of a display's socket does not hide it"
 }
 
+test_a_gamescope_display_is_seen() {
+  new_case gamescope
+  # shellcheck disable=SC2016
+  in_terminal 'python3 "$S" "$K" --name game --display "${K%/*}/gamescope-0" &'
+  started game
+  fm_fp_set_root "$SHELL_PID" || fail "gamescope: the terminal's shell was refused"
+  judge
+  expect_code 1 "$VERDICT" "gamescope: the program was cleared"
+  assert_contains "$FM_FP_FOREIGN" "$PID connected to a display" "gamescope: the reason"
+  end_case
+  pass "a program on a gamescope display is refused"
+}
+
+# Without the kernel's socket interface ss lists connections with peer 0.
+test_a_socket_list_without_peers_is_unreadable_and_an_empty_one_is_not() {
+  new_case no-peers
+  mkdir -p "$CASE/fakebin"
+  # shellcheck disable=SC2016 # the stand-in expands it
+  printf '#!/bin/sh\ncase "$1" in -x*) cat "%s" ;; esac\n' "$CASE/rows" > "$CASE/fakebin/ss"
+  chmod +x "$CASE/fakebin/ss"
+  # shellcheck disable=SC2016
+  in_terminal 'python3 "$S" "$K" --name own &'
+  started own
+  fm_fp_set_root "$SHELL_PID" || fail "no-peers: the terminal's shell was refused"
+  printf 'u_str ESTAB 0 0 %s 11 * 0\nu_str ESTAB 0 0 * 12 * 0\n' /tmp/.X11-unix/X0 > "$CASE/rows"
+  PATH="$CASE/fakebin:$PATH" judge
+  expect_code 1 "$VERDICT" "no-peers: a list that names no peer cleared the program"
+  assert_contains "$FM_FP_FOREIGN" "$PID its connections cannot be read" "no-peers: the reason"
+  : > "$CASE/rows"
+  PATH="$CASE/fakebin:$PATH" judge
+  expect_code 0 "$VERDICT" "no-peers: a machine without a connection was refused: $FM_FP_FOREIGN"
+  printf 'u_dgr UNCONN 0 0 * 11 * 0\n' > "$CASE/rows"
+  PATH="$CASE/fakebin:$PATH" judge
+  expect_code 0 "$VERDICT" "no-peers: an unconnected socket alone was refused: $FM_FP_FOREIGN"
+  end_case
+  pass "connections that all lack their peer refuse, and no connection at all does not"
+}
+
 # Prints a command that runs another one in a network namespace of its own.
 other_network() {
   if unshare --user --map-root-user --net true 2>/dev/null; then
@@ -312,6 +350,7 @@ test_a_program_in_another_network_namespace_is_refused() {
     return 0
   fi
   new_case other-network
+  # shellcheck disable=SC2016
   in_terminal "$enter"' python3 "$S" "$K" --name browser --display "${K%/*}/.X11-unix/X77" &'
   started browser
   [ "$(readlink "/proc/$PID/ns/net")" != "$(readlink /proc/self/ns/net)" ] \
@@ -649,6 +688,8 @@ else
     test_a_program_on_a_display_is_refused \
     test_a_line_break_in_a_name_hides_no_connection \
     test_a_display_in_a_folder_with_a_space_or_a_line_break_is_seen \
+    test_a_gamescope_display_is_seen \
+    test_a_socket_list_without_peers_is_unreadable_and_an_empty_one_is_not \
     test_a_program_in_another_network_namespace_is_refused \
     test_a_detached_server_is_refused_and_a_background_server_is_not \
     test_the_folder_policy_asks_only_for_the_display \

@@ -33,7 +33,11 @@
 # enough, and with neither the look fails. Display and TCP on Linux from ss and
 # the process's own descriptors; on macOS the display sign is a program path
 # inside an .app folder and TCP comes from lsof (from documentation, not tried).
-# A display that is reached over TCP (X11 through ssh) is not seen as a display.
+# Not seen as a display: one reached over TCP (X11 through ssh), and a Wayland
+# socket whose compositor chose a name other than wayland-N or gamescope-N.
+# Not seen in the folder: a program whose working directory may not be read, or
+# that has the folder under another path, as in a sandbox. Neither gets a signal,
+# and treehouse does not see them either, so the folder is returned under them.
 #
 # Use:
 #   fm_fp_begin <task-id> <spawn_gen> <terminal|folder>
@@ -306,11 +310,16 @@ fm_fp_scan() {  # <dir>...
 
 # The client end of every connection to an X11 or Wayland socket. The path may
 # hold spaces and line breaks, so the row is matched from its end: path, number,
-# the peer's address (always *) and the peer's number.
+# the peer's address (always *) and the peer's number. Without the kernel's socket
+# interface ss gives every connection the peer 0, which fails the look.
 fm_fp_display_sockets() {
   local table
   table=$(ss -xH 2>/dev/null) || return 1
-  awk '/(\.X11-unix\/X|\/wayland-)[0-9]+ +[0-9]+ +\* +[1-9][0-9]* *$/ { print $NF }' <<< "$table"
+  awk '
+    /^u_(str|seq) +ESTAB / { connected = 1 }
+    / \* +[1-9][0-9]* *$/ { peers = 1 }
+    /(\.X11-unix\/X|\/(wayland|gamescope)-)[0-9]+ +[0-9]+ +\* +[1-9][0-9]* *$/ { print $NF }
+    END { exit connected && !peers }' <<< "$table"
 }
 
 fm_fp_listen_sockets() {
