@@ -6,8 +6,9 @@
 # lavish-axi starts the shared page server, and with it the user's browser when
 # none runs. Both keep the folder they were started from for as long as they
 # live, so a call from a worktree leaves the browser there and the worktree
-# cannot be cleaned up while it is open (bin/fm-folder-programs-lib.sh). Every
-# command of lavish-axi can start the server, so every call goes through here.
+# cannot be cleaned up while it is open (bin/fm-folder-programs-lib.sh). Of
+# lavish-axi's commands only open, poll, reply and end start the server when
+# none runs, and server is the server itself; every call goes through here.
 #
 # A relative path of an existing file is made absolute first; the text after
 # --agent-reply is left as it is.
