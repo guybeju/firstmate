@@ -1267,12 +1267,23 @@ The check compares new commits and open pull requests on github.com, only reads 
 It prints a line for a new hit at once, and at most once an hour for the same watch, trigger, and kind of failure when it could not look or left work for its next run.
 Silence therefore means that it looked and found nothing new, or that it said within the last hour that it could not look.
 
+`bin/fm-pr-merge.sh` refuses to merge a pull request while a watch of any home on this machine covers it and the home that keeps that watch has not cleared the pull request's current head commit; its header owns the rule and the words of each refusal.
+It compares the changed files itself, so a hit that the check has not written down yet makes no difference, and a new commit needs a new clear.
+When a home, a record, or the list of changed files cannot be read in full, it refuses every merge that could depend on it, and the way out is to repair what the message names.
+A home that has no watches about the repository or the pull request sees no difference.
+`--allow-watch <home>/<watch-id>` lets one watch through for one merge, only on the captain's own word that names that pull request and that watch, and leaves a line in the merging home's `data/watch-overrides.jsonl`.
+
+The optional local, gitignored file `config/watch-block-off` in the top home of this machine switches that refusal off for every home here, and each merge then prints that it is off; the check goes on as before.
+An agent creates it only on the captain's word, never to get past a refusal.
+In any other home the file does nothing.
+
 Each live watch keeps one backlog row held until its review date, and the open hits of a watch share one more row, which [`bin/fm-wait-relay.sh`](captain-hold-lifecycle.md) raises like any other parked row without a date.
 With `config/backlog-backend=manual` no row is written: the command or the check prints the row to add or close, and nothing raises a hit again after that one line.
 
 What this does not do:
 
-- It blocks no merge yet. A hit is a follow-up, and a pull request that touches a watched path can still be merged.
+- Only a merge through `bin/fm-pr-merge.sh` is refused.
+- A merge on the GitHub page or with `gh` by hand, a local landing with `bin/fm-merge-local.sh`, a merge on another machine, and a merge by a home that still runs older Firstmate code are not stopped; when one lands on a watched branch of github.com, the check reports it afterwards.
 - Nothing here stops a program that means to get past it: every home runs as the same user, and the refusals guard against mistakes.
 - The watches of a home on another machine are not seen here, and that home does not see these; `bin/fm-watches.sh list` names the remote homes it left out.
 - Only pull requests and branches on github.com can be watched so far.
