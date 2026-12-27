@@ -631,7 +631,8 @@ test_s4_the_refusal_does_not_hand_over_the_key() {
 test_text_of_a_record_is_never_run_opened_or_printed() {
   local bad text
   make_case hostile
-  text='$(touch '"$CASE"'/ran) `touch '"$CASE"'/ran`; ../../x'
+  mkdir "$CASE/user-home"
+  text='$(touch ~/ran) `touch ~/ran`; ../../x'
   watch "$SECURITY" ci '.title = "'"$text"'" | .then = .title | .triggers[0].text = .title
     | .triggers[0].paths = ["$(touch ran)/", "`id`*x"]'
   run_merge "$MATE"
@@ -650,7 +651,7 @@ test_text_of_a_record_is_never_run_opened_or_printed() {
     assert_not_contains "$ERR" SECRET "a value of a refused record was printed"
     assert_not_contains "$ERR" $'\033' "a control code was printed"
   done
-  assert_absent "$CASE/ran" "text of a record was run"
+  assert_absent "$CASE/user-home/ran" "text of a record was run"
   assert_absent "$PWD/ran" "a watched path was run"
   pass "text of a record runs nothing, opens nothing and is not printed"
 }
