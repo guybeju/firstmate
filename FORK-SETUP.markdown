@@ -297,6 +297,10 @@ bin/fm-board.sh install-rules
   順序不能反：每一個 home，遠端的 second mate 也算，都要先跑有 fork 那一半（guybeju/firstmate#141）的版本，看板才換成送第七欄的這一版。
   不認得第七欄的 `answers` 拒絕看板送去的每一個作答，記成失敗、頁面寫出原因，什麼都沒寫入（[port kit](fm-board/spec/port-to-a-fork.markdown) 第 2.6 節）。
   **確認**：更新之前，每個 home 的 `bin/fm-captain-hold.sh --help` 裡都有 `--question-sha256`。
+- **狀態讀不懂的 agent 晚一點才提醒的那一次更新**（只有一次）：預設從立刻提醒改成 10 分鐘，而且要期限之後才開始的一次好的讀取仍然讀不懂才提醒（[lifecycle](myshape/spec/lifecycle.markdown) 第 1、5 節）。
+  已經在用的看板存著自己的期限設定，新的預設碰不到它：更新後在首頁「更多」分頁的「期限設定」，把「狀態讀不懂的 agent」的提醒改成 10（分鐘），按〔存〕；交給你的期限不用改。
+  更新當下已經是「狀態讀不懂」的卡可能重新計時一次：可能再提醒一次，交給你的 1 天也重新算。
+  **確認**：那一列的提醒是 10，和列名後面括號裡的預設（`10／1440`）相同。
 - **規則範本有變**：更新後 `bin/fm-board.sh rules` 會印 `和範本不同`；由使用者決定之後再跑一次 `bin/fm-board.sh install-rules`，再重開 session。
   有 second mate 時，先和第 8 節第 4 點一樣確認每個 home 都是 `相同` 再裝：新的規則可能用到只有新版程式才有的指令，例如共用規則從 v3 起叫 second mate 跑 `bin/fm-board.sh tag`，還沒更新的 home 沒有這支指令。
 - **上游有新版**：只有在 fork 的維護者把上游的 `main` 合併進 `carry` 之後才會到你手上，之後就和「fork 有新版」一樣（[rollout「之後怎麼更新」](fm-board/spec/rollout.markdown)）。
