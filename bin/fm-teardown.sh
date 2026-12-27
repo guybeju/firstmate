@@ -2442,7 +2442,7 @@ task_terminal_pid() {  # <backend> <target>
             | select(.pane_id == $pane).shell_pid
             | select(type == "number" and . > 1) | floor' 2>/dev/null
       ;;
-    tmux) tmux display-message -p -t "$2" '#{pane_pid}' 2>/dev/null ;;
+    tmux) [ -n "$2" ] && tmux display-message -p -t "$2" '#{pane_pid}' 2>/dev/null ;;
   esac
 }
 
@@ -2787,6 +2787,7 @@ safe_rm_rf() {
 safe_rm_rf_child_worktree() {
   local target=$1 project=$2
   validate_child_worktree_for_removal "$target" "$project" >/dev/null || return 1
+  fm_fp_require_empty "$target" || return "$TEARDOWN_FOLDER_IN_USE"
   rm -rf -- "$target"
 }
 
@@ -3294,6 +3295,44 @@ validate_firstmate_home_children_removal() {
   done
 }
 
+# The worktree of a child whose programs its cleanup looks at: none when the
+# slot already belongs to another task.
+child_program_worktree() {  # <child-meta> <child-id>
+  local wt proj rc=0
+  wt=$(meta_value "$1" worktree)
+  proj=$(meta_value "$1" project)
+  [ -n "$wt" ] && [ -d "$wt" ] || return 0
+  if fm_treehouse_pool_slot "$proj" "$wt"; then
+    require_owned_worktree_slot_record "$2" "$wt" 2>/dev/null || rc=$?
+  fi
+  [ "$rc" -eq "$TEARDOWN_SLOT_REASSIGNED_RC" ] || printf '%s\n' "$wt"
+}
+
+child_terminal_target() {  # <child-meta> <backend>
+  if [ "$2" = orca ]; then meta_value "$1" terminal; else fm_backend_target_of_meta "$1"; fi
+}
+
+# The look before the first child is touched. cleanup_firstmate_home_children
+# looks again at each child right before it closes that child's terminal.
+preflight_firstmate_home_child_programs() {  # <home>
+  local sub_state="$1/state" child_meta child_id child_backend child_home
+  for child_meta in "$sub_state"/*.meta; do
+    [ -e "$child_meta" ] || continue
+    child_id=$(basename "$child_meta" .meta)
+    if [ "$(meta_value "$child_meta" kind)" = secondmate ]; then
+      child_home=$(meta_value "$child_meta" home)
+      [ -n "$child_home" ] || child_home=$(meta_value "$child_meta" worktree)
+      preflight_firstmate_home_child_programs "$child_home" || return 1
+      continue
+    fi
+    child_backend=$(fm_backend_of_meta "$child_meta")
+    begin_task_programs "$child_id" "$sub_state" "$child_backend" \
+      "$(child_terminal_target "$child_meta" "$child_backend")"
+    require_task_programs first "$(child_program_worktree "$child_meta" "$child_id")" \
+      "$(meta_value "$child_meta" tasktmp)" || return 1
+  done
+}
+
 TEARDOWN_HERDR_LOCK_RECORDS=
 teardown_release_herdr_locks() {
   local lock_session lock_path
@@ -3474,6 +3513,9 @@ endpoint_close_refusal() {  # <subject> <backend> <target> <honors-force>
 
 cleanup_firstmate_home_children() {
   local home=$1 archive_parent=${2:-$ID} sub_state child_meta child_id child_t child_wt child_proj child_kind child_home child_rex_home child_backend child_orca_worktree_id child_return_rc child_busy_gen child_owner_rc child_pool_slot
+  local -a child_folders
+  # Each level of homes works on one task at a time; its caller's stays intact.
+  local FM_FP_TASK FM_FP_POLICY FM_FP_TASK_START FM_FP_ROOT FM_FP_SNAPSHOT FM_FP_FROZEN FM_FP_STOPPED
   sub_state="$home/state"
   [ -d "$sub_state" ] || return 0
   for child_meta in "$sub_state"/*.meta; do
@@ -3484,16 +3526,17 @@ cleanup_firstmate_home_children() {
     child_kind=$(meta_value "$child_meta" kind)
     [ -n "$child_kind" ] || child_kind=ship
     child_backend=$(fm_backend_of_meta "$child_meta")
-    if [ "$child_backend" = orca ]; then
-      child_t=$(meta_value "$child_meta" terminal)
-    else
-      child_t=$(fm_backend_target_of_meta "$child_meta")
-    fi
+    child_t=$(child_terminal_target "$child_meta" "$child_backend")
     if [ "$child_backend" = orca ] && [ "$child_kind" != secondmate ]; then
       child_orca_worktree_id=$(require_orca_worktree_id "$child_meta") || return 1
       if [ -n "$child_wt" ] && [ -e "$child_wt" ]; then
         validate_child_worktree_for_removal "$child_wt" "$child_proj" >/dev/null || return 1
       fi
+    fi
+    begin_task_programs "$child_id" "$sub_state" "$child_backend" "$child_t"
+    if [ "$child_kind" != secondmate ]; then
+      child_folders=("$(child_program_worktree "$child_meta" "$child_id")" "$(meta_value "$child_meta" tasktmp)")
+      require_task_programs late "${child_folders[@]}" || return "$TEARDOWN_FOLDER_IN_USE"
     fi
     if [ -n "$child_t" ]; then
       if [ "$child_backend" = herdr ]; then
@@ -3526,6 +3569,9 @@ cleanup_firstmate_home_children() {
           || { endpoint_close_refusal "child $child_id" "$child_backend" "$child_t" 0; return 1; }
       fi
     fi
+    if [ "$child_kind" != secondmate ]; then
+      stop_task_programs "${child_folders[@]}" || return "$TEARDOWN_FOLDER_IN_USE"
+    fi
     teardown_export_records "$sub_state" "$child_id" || return 1
     if [ "$child_kind" = secondmate ]; then
       child_home=$(meta_value "$child_meta" home)
@@ -3540,6 +3586,7 @@ cleanup_firstmate_home_children() {
         rm -f "$child_wt/.claude/settings.local.json" "$child_wt/.opencode/plugins/fm-turn-end.js" \
           "$child_wt/.fm-grok-turnend" "$child_wt/.fm-kimi-turnend"
       fi
+      fm_fp_require_empty "$child_wt" || return "$TEARDOWN_FOLDER_IN_USE"
       fm_backend_remove_worktree "$child_backend" "$child_orca_worktree_id" || return 1
     elif [ -n "$child_wt" ] && [ -d "$child_wt" ]; then
       # The same ownership determination as the parent's own slot: a child
@@ -3573,13 +3620,13 @@ cleanup_firstmate_home_children() {
             fm_treehouse_slot_owner_release "$child_wt" "$child_id"
           else
             child_return_rc=$?
-            if [ "$child_return_rc" -eq "$TEARDOWN_TREEHOUSE_LOCK_REFUSED" ]; then
-              return "$child_return_rc"
-            fi
-            safe_rm_rf_child_worktree "$child_wt" "$child_proj"
+            case "$child_return_rc" in
+              "$TEARDOWN_TREEHOUSE_LOCK_REFUSED"|"$TEARDOWN_FOLDER_IN_USE") return "$child_return_rc" ;;
+            esac
+            safe_rm_rf_child_worktree "$child_wt" "$child_proj" || return $?
           fi
         else
-          safe_rm_rf_child_worktree "$child_wt" "$child_proj"
+          safe_rm_rf_child_worktree "$child_wt" "$child_proj" || return $?
         fi
       fi
     fi
@@ -3602,6 +3649,7 @@ cleanup_firstmate_home_children() {
       "$sub_state/$child_id.cursor-session" "$sub_state/$child_id.reconcile-nudged" \
       "$sub_state/$child_id.claude-settings.json" "$sub_state/$child_id.devin-config.json" \
       "$sub_state/$child_id.polytoken-busy.sh" \
+      "$(fm_fp_record_path "$sub_state" "$child_id")" \
       "$sub_state/.$child_id.branch-outcome-index"
     rm -rf "$sub_state/$child_id.kiro-home"
     chmod u+w "$sub_state/$child_id.git-hooks" 2>/dev/null || true
@@ -3673,7 +3721,12 @@ if [ "$KIND" = secondmate ]; then
 fi
 
 if [ "$KIND" = secondmate ] && [ "$FORCE" = "--force" ]; then
-  cleanup_firstmate_home_children "$HOME_PATH" || exit $?
+  preflight_firstmate_home_child_programs "$HOME_PATH" || exit 1
+  cleanup_firstmate_home_children "$HOME_PATH" || {
+    rc=$?
+    [ "$rc" != "$TEARDOWN_FOLDER_IN_USE" ] || rc=1
+    exit "$rc"
+  }
 fi
 
 if [ "$KIND" = scout ] && [ "$FORCE" != "--force" ]; then

@@ -5692,6 +5692,72 @@ test_a_slot_that_belongs_to_another_task_is_not_looked_at() {
   pass "a slot that already belongs to another task is neither looked at nor returned"
 }
 
+make_child_programs_case() {  # <name>; sets CASE, CHILD_HOME and CHILD_WT
+  CASE=$(make_case "$1")
+  write_meta "$CASE" local-only secondmate
+  : > "$CASE/keep"
+  mkdir -p "$CASE/.X11-unix"
+  use_programs_fakes
+  CHILD_HOME="$CASE/secondmate-home"
+  CHILD_WT="$CASE/child-wt"
+  mkdir -p "$CHILD_HOME/state" "$CHILD_HOME/data" "$CHILD_HOME/config" "$CHILD_HOME/projects"
+  printf '%s\n' task-x1 > "$CHILD_HOME/.fm-secondmate-home"
+  printf '%s\n' "home=$CHILD_HOME" >> "$CASE/state/task-x1.meta"
+  git -C "$CASE/project" worktree add -q -b fm/child "$CHILD_WT" main
+  fm_write_meta "$CHILD_HOME/state/child.meta" \
+    "window=firstmate:fm-child" "endpoint_task_id=child" "worktree=$CHILD_WT" \
+    "project=$CASE/project" "kind=scout" "mode=local-only"
+}
+
+test_a_childs_own_survivor_does_not_stop_the_retirement() {
+  make_child_programs_case child-survivor
+  # shellcheck disable=SC2016 # the terminal's shell expands it
+  start_task_terminal 'cd "$C/child-wt"; setsid python3 "$S" "$C/keep" --name survivor &'
+  wait_program survivor
+  run_programs_teardown --force
+  expect_code 0 "$RC" "child-survivor: retirement should succeed: $(cat "$CASE/stderr")"
+  ! program_lives survivor || fail "child-survivor: the child's survivor was not stopped"
+  assert_grep "return --force $CHILD_WT" "$CASE/treehouse.log" "child-survivor: the child's copy was not returned"
+  assert_absent "$CHILD_HOME" "child-survivor: the home was not removed"
+  end_programs
+  pass "a child's own program that outlives its terminal is stopped and the retirement completes"
+}
+
+test_a_foreign_program_in_a_childs_folder_refuses_before_the_first_child() {
+  make_child_programs_case child-foreign
+  start_user_program "$CHILD_WT" browser --display "$CASE/.X11-unix/X77"
+  run_programs_teardown --force
+  expect_code 1 "$RC" "child-foreign: retirement should refuse"
+  assert_grep "child is not cleaned up; nothing was stopped or changed" "$CASE/stderr" "child-foreign: message"
+  assert_grep "process $PROGRAM_PID, " "$CASE/stderr" "child-foreign: the program is not named"
+  program_lives browser || fail "child-foreign: the user's program was stopped"
+  assert_absent "$CASE/treehouse.log" "child-foreign: treehouse was called"
+  assert_no_grep kill-window "$CASE/tmux.log" "child-foreign: a terminal was closed"
+  assert_present "$CHILD_HOME/state/child.meta" "child-foreign: the child's record is gone"
+  end_programs
+  pass "a foreign program in a child's folder refuses before any child is touched"
+}
+
+test_a_childs_folder_in_use_is_never_deleted_after_a_failed_return() {
+  make_child_programs_case child-delete
+  cat > "$CASE/fakebin/treehouse" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$CASE/treehouse.log"
+( cd "$CHILD_WT" && exec python3 "$STANDIN" "$CASE/keep" --name late ) > /dev/null 2>&1 &
+while [ ! -s "$CASE/keep.late.pid" ]; do sleep 0.05; done
+echo "error: simulated failure" >&2
+exit 1
+EOF
+  run_programs_teardown --force
+  expect_code 1 "$RC" "child-delete: retirement should refuse"
+  assert_present "$CASE/treehouse.log" "child-delete: the fixture did not reach the return"
+  assert_present "$CHILD_WT/.git" "child-delete: the folder was deleted under a running program"
+  program_lives late || fail "child-delete: the program was stopped"
+  assert_present "$CHILD_HOME/state/child.meta" "child-delete: the child's record is gone"
+  end_programs
+  pass "a child's folder with a program in it is not deleted when its return failed"
+}
+
 test_lsof_error_refuses_before_removal() {
   local case_dir rc
   case_dir=$(make_case lsof-error-refusal)
@@ -6766,5 +6832,8 @@ test_the_service_manager_is_no_terminal
 test_a_program_that_enters_between_two_returns_stops_the_retry
 test_a_herdr_task_keeps_its_snapshot_over_the_close
 test_a_slot_that_belongs_to_another_task_is_not_looked_at
+test_a_childs_own_survivor_does_not_stop_the_retirement
+test_a_foreign_program_in_a_childs_folder_refuses_before_the_first_child
+test_a_childs_folder_in_use_is_never_deleted_after_a_failed_return
 test_persistent_scan_refuses_after_bounded_retries
 test_process_exit_during_identity_lookup_does_not_refuse
