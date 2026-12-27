@@ -1770,15 +1770,17 @@ read_expected_checks() {
   fi
   repo=$(printf '%s' "$PR_HOST/$PR_PATH" | tr '[:upper:]' '[:lower:]')
   # shellcheck disable=SC2016 # A jq program.
-  readable_record "$file" && answer=$(jq -Rsr --arg repo "$repo" '
+  if ! readable_record "$file" || ! answer=$(jq -Rsr --arg repo "$repo" '
       [split("\n") | to_entries[] | select(.value | test("^(#.*|\\s*)$") | not)
         | {line: (.key + 1)} + ((.value | select(test("[[:cntrl:]]") | not)
             | capture("^(?<repo>[^\\s/]+/[^\\s/]+/[^\\s/]+) (?<context>\\S(.*\\S)?)$")) // {})]
       | (map(select(.context == null))[0].line) as $bad
       | if $bad then "line \($bad)"
         else map(select(.repo | ascii_downcase == $repo) | {context, app_id: null}) | tojson end
-    ' "$file" 2>/dev/null) \
-    || { merge_refused "the expected checks $(fm_watches_quote "$file" 4096) cannot be read"; return 1; }
+    ' "$file" 2>/dev/null); then
+    merge_refused "the expected checks $(fm_watches_quote "$file" 4096) cannot be read"
+    return 1
+  fi
   case "$answer" in
     line*)
       merge_refused "$answer of the expected checks $(fm_watches_quote "$file" 4096) is not \"<host>/<owner>/<repo> <check name>\""
@@ -2012,10 +2014,12 @@ captain_held_rows() {
 
 refuse_held_pull_request() {
   local data="${FM_DATA_OVERRIDE:-$FM_HOME/data}" unread="the backlog of this home cannot be read" listing held id row
-  data=$(fm_backlog_data_absolute "$data") && fm_backlog_source_present "$data" "$data" \
-    && listing=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-tasks-axi.sh" list --fields hold_kind --limit 100000 2>/dev/null) \
-    && held=$(captain_held_rows <<< "$listing") \
-    || { merge_refused "$unread"; return 1; }
+  if ! data=$(fm_backlog_data_absolute "$data") || ! fm_backlog_source_present "$data" "$data" \
+    || ! listing=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-tasks-axi.sh" list --fields hold_kind --limit 100000 2>/dev/null) \
+    || ! held=$(captain_held_rows <<< "$listing"); then
+    merge_refused "$unread"
+    return 1
+  fi
   for id in $held; do
     row=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-tasks-axi.sh" show "$id" --full 2>/dev/null) \
       || { merge_refused "$unread"; return 1; }

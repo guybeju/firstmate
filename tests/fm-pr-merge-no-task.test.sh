@@ -94,8 +94,8 @@ chmod +x "$FAKEBIN/gh" "$FAKEBIN/gh-axi" "$FAKEBIN/glab"
 
 # view <jq edit>: change what the pull request looks like.
 view() {
-  jq "$1" "$CASE/view.json" > "$CASE/view.next" && mv "$CASE/view.next" "$CASE/view.json" \
-    || fail "the edit of the view is not valid: $1"
+  jq "$1" "$CASE/view.json" > "$CASE/view.next" || fail "the edit of the view is not valid: $1"
+  mv "$CASE/view.next" "$CASE/view.json"
 }
 
 # --- homes and records -------------------------------------------------------
