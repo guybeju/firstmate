@@ -10,6 +10,15 @@ set -u
 
 # shellcheck source=tests/lib.sh disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+TMP_ROOT=$(fm_test_tmproot fm-folder-programs)
+# The libraries of the loop and the listeners read a home when they are loaded.
+export FM_HOME="$TMP_ROOT/unused-home" FM_STATE_OVERRIDE="$TMP_ROOT/unused-home/state"
+# shellcheck source=bin/fm-pr-lib.sh disable=SC1091
+. "$ROOT/bin/fm-pr-lib.sh"
+# shellcheck source=bin/fm-wake-lib.sh disable=SC1091
+. "$ROOT/bin/fm-wake-lib.sh"
+# shellcheck source=bin/fm-procevent-lib.sh disable=SC1091
+. "$ROOT/bin/fm-procevent-lib.sh"
 # shellcheck source=bin/fm-folder-programs-lib.sh disable=SC1091
 . "$ROOT/bin/fm-folder-programs-lib.sh"
 
@@ -18,7 +27,6 @@ if [ "$(uname -s)" != Linux ]; then
   exit 0
 fi
 
-TMP_ROOT=$(fm_test_tmproot fm-folder-programs)
 STANDIN="$ROOT/tests/folder-program-standin.py"
 
 new_case() {  # <name>; sets CASE, FOLDER and KEEP
@@ -361,6 +369,152 @@ test_the_start_line_records_the_terminal_process() {
   pass "the recorded terminal process holds for this boot and this start only"
 }
 
+# --- a home's own loop and listeners ---------------------------------------------------
+
+# FOLDER becomes a home whose scripts are stand-ins under the real names. Each
+# starts one program in the home and waits for it.
+new_home() {  # <name>
+  local script
+  new_case "$1"
+  mkdir -p "$FOLDER/bin" "$FOLDER/state/.watch.lock" "$FOLDER/state/procevent" "$CASE/claims"
+  chmod 700 "$FOLDER/state"
+  FM_PROCEVENT_CLAIM_ROOT="$CASE/claims"
+  for script in fm-watch-arm.sh fm-watch.sh fm-procevent.sh; do
+    cat > "$FOLDER/bin/$script" <<EOF
+#!/usr/bin/env bash
+cd "$FOLDER"
+echo \$\$ > "$CASE/\$FM_TEST_AS.pid"
+[ "\$FM_TEST_AS" != arm ] || { FM_TEST_AS=loop "$FOLDER/bin/fm-watch.sh" & }
+\${FM_TEST_UNDER:-} python3 "$STANDIN" "$KEEP" --name "\$FM_TEST_AS-child" \${FM_TEST_CHILD:-} &
+wait
+EOF
+    chmod +x "$FOLDER/bin/$script"
+  done
+}
+
+home_script() {  # <name> <script> [argument...]; sets PID
+  local name=$1 script=$2
+  shift 2
+  FM_TEST_AS=$name "$FOLDER/bin/$script" "$@" &
+  wait_for_file "$CASE/$name.pid"
+  started "$name-child"
+  PID=$(cat "$CASE/$name.pid")
+  STANDIN_PIDS="$STANDIN_PIDS $PID"
+}
+
+start_loop() {  # starts the arm script, and through it the loop with its lock
+  home_script arm fm-watch-arm.sh
+  wait_for_file "$CASE/loop.pid"
+  started loop-child
+  record_loop "$(cat "$CASE/loop.pid")" "$FOLDER"
+}
+
+record_loop() {  # <pid> <home>
+  local lock="$FOLDER/state/.watch.lock"
+  echo "$1" > "$lock/pid"
+  echo "$2" > "$lock/fm-home"
+  echo "$2/bin/fm-watch.sh" > "$lock/watcher-path"
+  fm_pid_identity "$1" > "$lock/pid-identity"
+}
+
+start_runner() {  # <source-id> <home>; a runner with its claim
+  home_script "$1" fm-procevent.sh _start "$1"
+  RUNNER=$PID
+  RUNNER_IDENTITY=$(fm_pid_identity "$RUNNER")
+  printf '%s\n' "$2" "$RUNNER" token "$RUNNER_IDENTITY" "$2/state/procevent" '' active \
+    > "$FM_PROCEVENT_CLAIM_ROOT/$1.claim"
+}
+
+start_guard() {  # <name> <source-id> <runner-pid> <runner-identity>
+  home_script "$1" fm-procevent.sh _owner-watchdog "$2" "$3" "$4" \
+    "$FOLDER/state/procevent/.owner-guard-ready.x" 1 2
+}
+
+judge_home() {
+  fm_fp_leave_out_home "$FOLDER"
+  judge
+}
+
+test_a_homes_own_loop_and_listeners_do_not_count() {
+  new_home home-own
+  start_loop
+  start_runner src "$FOLDER"
+  start_guard guard src "$RUNNER" "$RUNNER_IDENTITY"
+  judge
+  assert_equals "$(wc -l <<< "$FM_FP_FOUND")" 8 "home-own: the fixture is not in the home"
+  expect_code 1 "$VERDICT" "home-own: without the records everything counts"
+  judge_home
+  expect_code 0 "$VERDICT" "home-own: the home's own programs count: $FM_FP_FOREIGN"
+  assert_equals "$FM_FP_OWN" '' "home-own: a program of the home is named as one to stop"
+  standin foreign
+  judge
+  expect_code 1 "$VERDICT" "home-own: a foreign program beside them was not seen"
+  assert_equals "${FM_FP_FOREIGN%% *}" "$PID" "home-own: another program than the foreign one is named"
+  end_case
+  pass "the loop, its script, the runner, its guard and all their children are left out"
+}
+
+test_a_homes_own_loop_below_the_terminal_is_not_to_be_stopped() {
+  new_home home-terminal
+  in_terminal "FM_TEST_AS=arm \"\$PWD/bin/fm-watch-arm.sh\" & python3 \"\$S\" \"\$K\" --name mate &"
+  wait_for_file "$CASE/loop.pid"
+  started loop-child
+  record_loop "$(cat "$CASE/loop.pid")" "$FOLDER"
+  started mate
+  fm_fp_set_root "$SHELL_PID" || fail "home-terminal: the terminal's shell was refused"
+  judge_home
+  expect_code 0 "$VERDICT" "home-terminal: $FM_FP_FOREIGN"
+  assert_equals "${FM_FP_OWN%% *}" "$PID" "home-terminal: the mate's own program is not first"
+  assert_equals "$(grep -c . <<< "$FM_FP_OWN")" 1 "home-terminal: the loop would be stopped: $FM_FP_OWN"
+  end_case
+  pass "a loop that descends from the terminal is left out all the same"
+}
+
+test_a_foreign_program_below_a_listener_still_counts() {
+  local options
+  for options in '--listen' "--display @X"; do
+    new_home "home-below${options%% *}"
+    FM_TEST_UNDER=setsid FM_TEST_CHILD=${options/@X/$CASE/.X11-unix/X77} start_runner src "$FOLDER"
+    judge_home
+    expect_code 1 "$VERDICT" "home-below: a program with $options below a listener was left out"
+    assert_equals "${FM_FP_FOREIGN%% *}" "$(cat "$KEEP.src-child.pid")" "home-below: another program is named"
+    end_case
+  done
+  pass "a detached server and a program on a display count, also below a listener"
+}
+
+test_only_records_of_this_home_leave_a_program_out() {
+  new_home home-records
+  mkdir -p "$CASE/other/state"
+  local runner identity
+  start_loop
+  record_loop "$(cat "$CASE/loop.pid")" "$CASE/other"
+  judge_home
+  assert_equals "$(grep -c . <<< "$FM_FP_FOREIGN")" 4 "home-records: a lock of another home was used"
+  record_loop "$(cat "$CASE/loop.pid")" "$FOLDER"
+  echo "linux-starttime=1 cmdline-hex=00" > "$FOLDER/state/.watch.lock/pid-identity"
+  judge_home
+  assert_equals "$(grep -c . <<< "$FM_FP_FOREIGN")" 4 "home-records: a lock of an earlier process was used"
+  record_loop "$(cat "$CASE/loop.pid")" "$FOLDER"
+  judge_home
+  expect_code 0 "$VERDICT" "home-records: the fixture's own lock: $FM_FP_FOREIGN"
+
+  start_runner other "$CASE/other"
+  judge_home
+  assert_equals "$(grep -c . <<< "$FM_FP_FOREIGN")" 2 "home-records: a claim of another home was used"
+  rm -f "$FM_PROCEVENT_CLAIM_ROOT/other.claim"
+  start_runner src "$FOLDER"
+  runner=$RUNNER
+  identity=$RUNNER_IDENTITY
+  start_guard guard-id src2 "$runner" "$identity"
+  start_guard guard-number src "$$" "$identity"
+  start_guard guard-identity src "$runner" "${identity}00"
+  judge_home
+  assert_equals "$(grep -c . <<< "$FM_FP_FOREIGN")" 8 "home-records: a guard of another runner was left out"
+  end_case
+  pass "a lock, a claim or a guard that does not match exactly leaves nothing out"
+}
+
 # --- the message -----------------------------------------------------------------------
 
 test_the_message_gives_facts_and_no_way_to_stop_the_program() {
@@ -424,6 +578,10 @@ else
     test_a_failed_look_at_the_folders_is_not_an_empty_folder \
     test_a_terminal_process_that_owns_every_orphan_is_refused \
     test_the_start_line_records_the_terminal_process \
+    test_a_homes_own_loop_and_listeners_do_not_count \
+    test_a_homes_own_loop_below_the_terminal_is_not_to_be_stopped \
+    test_a_foreign_program_below_a_listener_still_counts \
+    test_only_records_of_this_home_leave_a_program_out \
     test_the_message_gives_facts_and_no_way_to_stop_the_program \
     test_a_name_cannot_write_lines_of_its_own
 fi

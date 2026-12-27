@@ -5709,6 +5709,185 @@ make_child_programs_case() {  # <name>; sets CASE, CHILD_HOME and CHILD_WT
     "project=$CASE/project" "kind=scout" "mode=local-only"
 }
 
+# A secondmate's home with copies of the real scripts, so its loop and its
+# listener are the home's own.
+make_mate_home_case() {  # <name>; sets CASE and MATE_HOME
+  CASE=$(make_case "$1")
+  write_meta "$CASE" local-only secondmate
+  : > "$CASE/keep"
+  use_programs_fakes
+  MATE_HOME="$CASE/mate-home"
+  mkdir -p "$MATE_HOME/state" "$MATE_HOME/data" "$MATE_HOME/config" "$MATE_HOME/projects"
+  cp -R "$ROOT/bin" "$MATE_HOME/bin"
+  printf '%s\n' task-x1 > "$MATE_HOME/.fm-secondmate-home"
+  printf '%s\n' "home=$MATE_HOME" >> "$CASE/state/task-x1.meta"
+  export FM_PROCEVENT_CLAIM_ROOT="$CASE/claims"
+}
+
+start_listener() {  # <home> <bin> <command...>; a real listener of that home
+  local home=$1 bin=$2
+  shift 2
+  fm_test_track_procevent_home "$home" "$FM_PROCEVENT_CLAIM_ROOT"
+  ( cd "$home" && export FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+    && "$bin/fm-procevent.sh" register lavish "src-${home##*/}" -- "$@" \
+    && "$bin/fm-procevent.sh" reconcile ) > "$CASE/listener.out" 2>&1 \
+    || fail "$(basename "$CASE"): the listener did not start: $(cat "$CASE/listener.out")"
+}
+
+start_mate_loop() {  # [ignore-term]; sets LOOP_PID
+  local tries=0
+  # A signal that is ignored when a shell starts stays ignored in it.
+  ( [ -z "${1:-}" ] || trap '' TERM
+    cd "$MATE_HOME" && exec env -u FM_STATE_OVERRIDE FM_HOME="$MATE_HOME" FM_POLL=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 PATH="$CASE/fakebin:$PATH" \
+    "$MATE_HOME/bin/fm-watch-arm.sh" ) > "$CASE/arm.out" 2>&1 &
+  until grep -q '^watcher: started' "$CASE/arm.out"; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 400 ] || fail "$(basename "$CASE"): the loop did not start: $(cat "$CASE/arm.out")"
+    sleep 0.1
+  done
+  LOOP_PID=$(cat "$MATE_HOME/state/.watch.lock/pid")
+}
+
+stop_mate_loop() {
+  env -u FM_STATE_OVERRIDE FM_HOME="$MATE_HOME" "$MATE_HOME/bin/fm-watch-arm.sh" --stop > /dev/null
+}
+
+process_lives() {  # <pid>
+  case "$(ps -o stat= -p "$1" 2>/dev/null)" in ''|Z*) return 1 ;; esac
+}
+
+test_a_home_with_its_loop_and_its_listener_retires() {
+  make_mate_home_case home-retires
+  start_listener "$MATE_HOME" "$MATE_HOME/bin" python3 "$STANDIN" "$CASE/keep" --name listener
+  wait_program listener
+  start_mate_loop
+  # shellcheck disable=SC2016 # the stand-in terminal's shell expands it
+  start_task_terminal 'cd "$C/mate-home"; run --name mate &'
+  wait_program mate
+  run_programs_teardown
+  expect_code 0 "$RC" "home-retires: retirement should succeed: $(cat "$CASE/stderr")"
+  assert_grep "watcher: stopped pid=$LOOP_PID" "$CASE/stderr" "home-retires: the loop was not stopped by its own script"
+  ! process_lives "$LOOP_PID" || fail "home-retires: the loop lives on"
+  ! program_lives listener || fail "home-retires: the listener lives on"
+  ! program_lives mate || fail "home-retires: the mate's own program lives on"
+  assert_no_regex "programs that task-x1 started: .*$LOOP_PID" "$CASE/stderr" "home-retires: the cleanup itself signalled the loop"
+  assert_absent "$MATE_HOME" "home-retires: the home was not removed"
+  assert_absent "$CASE/state/task-x1.meta" "home-retires: the record stayed"
+  end_programs
+  pass "a home with its real loop and a real listener retires, and nothing is left running in it"
+}
+
+test_a_detached_server_below_a_listener_refuses_before_any_change() {
+  make_mate_home_case home-foreign
+  # shellcheck disable=SC2016 # the listener's shell expands it
+  start_listener "$MATE_HOME" "$MATE_HOME/bin" sh -c \
+    'setsid python3 "$1" "$2" --name server --listen & exec python3 "$1" "$2" --name listener' \
+    listener "$STANDIN" "$CASE/keep"
+  wait_program listener
+  start_mate_loop
+  wait_program server
+  run_programs_teardown
+  expect_code 1 "$RC" "home-foreign: retirement should refuse"
+  assert_grep "nothing was stopped or changed" "$CASE/stderr" "home-foreign: the first refusal"
+  assert_regex "process $PROGRAM_PID, .*a server that was detached on purpose" "$CASE/stderr" "home-foreign: the server is not named"
+  assert_equals "$(grep -c '^  - ' "$CASE/stderr")" 1 "home-foreign: a program of the home itself is named"
+  program_lives server || fail "home-foreign: the server was stopped"
+  program_lives listener || fail "home-foreign: the listener was stopped"
+  process_lives "$LOOP_PID" || fail "home-foreign: the loop was stopped"
+  assert_no_grep kill-window "$CASE/tmux.log" "home-foreign: the terminal was closed"
+  assert_present "$MATE_HOME/state" "home-foreign: the home is gone"
+  assert_present "$CASE/state/task-x1.meta" "home-foreign: the record is gone"
+  stop_mate_loop
+  end_programs
+  pass "a detached server below a listener refuses while the home's loop and listener still run"
+}
+
+# run_teardown always sets FM_STATE_OVERRIDE to the state of the home that
+# cleans up, as a caller may. That home's own loop is a stand-in here: the stop
+# command decides by the lock alone.
+test_the_home_that_cleans_up_keeps_its_loop_and_its_listener() {
+  local own
+  make_mate_home_case home-own-loop
+  start_listener "$MATE_HOME" "$MATE_HOME/bin" python3 "$STANDIN" "$CASE/keep" --name listener
+  start_listener "$CASE" "$ROOT/bin" python3 "$STANDIN" "$CASE/keep" --name own-listener
+  start_mate_loop
+  start_user_program "$CASE" own-loop
+  own=$PROGRAM_PID
+  mkdir -p "$CASE/state/.watch.lock"
+  printf '%s\n' "$own" > "$CASE/state/.watch.lock/pid"
+  printf '%s\n' "$CASE" > "$CASE/state/.watch.lock/fm-home"
+  printf '%s\n' "$ROOT/bin/fm-watch.sh" > "$CASE/state/.watch.lock/watcher-path"
+  FM_HOME="$CASE" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_pid_identity "$2"' _ "$ROOT" "$own" \
+    > "$CASE/state/.watch.lock/pid-identity"
+  run_programs_teardown
+  expect_code 0 "$RC" "home-own-loop: retirement should succeed: $(cat "$CASE/stderr")"
+  ! process_lives "$LOOP_PID" || fail "home-own-loop: the retired home's loop lives on"
+  ! program_lives listener || fail "home-own-loop: the retired home's listener lives on"
+  program_lives own-loop || fail "home-own-loop: the loop of the home that cleans up was stopped"
+  program_lives own-listener || fail "home-own-loop: the listener of the home that cleans up was stopped"
+  assert_absent "$MATE_HOME" "home-own-loop: the home was not removed"
+  end_programs
+  pass "an inherited state folder does not turn the stop on the home that cleans up"
+}
+
+test_a_loop_that_ignores_term_ends_in_the_late_refusal() {
+  make_mate_home_case home-stubborn
+  start_mate_loop ignore-term
+  run_programs_teardown
+  expect_code 1 "$RC" "home-stubborn: retirement should refuse"
+  process_lives "$LOOP_PID" || fail "home-stubborn: the loop got more than one TERM"
+  assert_regex "process $LOOP_PID, .*still in the folder" "$CASE/stderr" "home-stubborn: the loop is not named"
+  assert_grep "stopped before: the terminal, the monitoring loop and the listeners of this home" "$CASE/stderr" \
+    "home-stubborn: what was already stopped"
+  assert_no_grep "nothing was stopped" "$CASE/stderr" "home-stubborn: a late refusal claims the first look"
+  assert_present "$MATE_HOME/state" "home-stubborn: the home was removed under its loop"
+  assert_present "$CASE/state/task-x1.meta" "home-stubborn: the record is gone"
+  fm_test_signal KILL --identity "$LOOP_PID"
+  end_programs
+  pass "a loop that outlives its stop keeps the home, gets no second signal and is named"
+}
+
+test_a_link_in_place_of_the_loops_script_refuses_before_any_change() {
+  make_mate_home_case home-linked-script
+  start_user_program "$CASE" holder
+  mkdir -p "$MATE_HOME/state/.watch.lock"
+  printf '%s\n' "$PROGRAM_PID" > "$MATE_HOME/state/.watch.lock/pid"
+  mv "$MATE_HOME/bin/fm-watch-arm.sh" "$MATE_HOME/bin/other.sh"
+  ln -s other.sh "$MATE_HOME/bin/fm-watch-arm.sh"
+  : > "$CASE/tmux.log"
+  run_programs_teardown
+  expect_code 1 "$RC" "home-linked-script: retirement should refuse"
+  assert_grep "no usable bin/fm-watch-arm.sh" "$CASE/stderr" "home-linked-script: the reason"
+  assert_no_grep kill-window "$CASE/tmux.log" "home-linked-script: the terminal was closed"
+  assert_present "$MATE_HOME/state" "home-linked-script: the home is gone"
+  assert_present "$CASE/state/task-x1.meta" "home-linked-script: the record is gone"
+  end_programs
+  pass "a home with a live loop and a link in place of its stop script refuses before any change"
+}
+
+test_force_does_not_pass_a_mates_terminal_that_stays_open() {
+  make_mate_home_case home-open-terminal
+  cat > "$CASE/fakebin/tmux" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$CASE/tmux.log"
+case "\${1:-}" in
+  kill-window) exit 1 ;;
+  list-windows) echo fm-task-x1 ;;
+esac
+EOF
+  start_mate_loop
+  run_programs_teardown --force
+  expect_code 1 "$RC" "home-open-terminal: retirement should refuse"
+  assert_grep "is still present after its close" "$CASE/stderr" "home-open-terminal: the reason"
+  process_lives "$LOOP_PID" || fail "home-open-terminal: the loop was stopped under an open terminal"
+  assert_present "$MATE_HOME/state" "home-open-terminal: the home is gone"
+  assert_present "$CASE/state/task-x1.meta" "home-open-terminal: the record is gone"
+  stop_mate_loop
+  end_programs
+  pass "--force does not go on to a secondmate's loop and home while its terminal is still open"
+}
+
 test_a_childs_own_survivor_does_not_stop_the_retirement() {
   make_child_programs_case child-survivor
   # shellcheck disable=SC2016 # the terminal's shell expands it
@@ -6835,5 +7014,11 @@ test_a_slot_that_belongs_to_another_task_is_not_looked_at
 test_a_childs_own_survivor_does_not_stop_the_retirement
 test_a_foreign_program_in_a_childs_folder_refuses_before_the_first_child
 test_a_childs_folder_in_use_is_never_deleted_after_a_failed_return
+test_a_home_with_its_loop_and_its_listener_retires
+test_a_detached_server_below_a_listener_refuses_before_any_change
+test_the_home_that_cleans_up_keeps_its_loop_and_its_listener
+test_a_loop_that_ignores_term_ends_in_the_late_refusal
+test_a_link_in_place_of_the_loops_script_refuses_before_any_change
+test_force_does_not_pass_a_mates_terminal_that_stays_open
 test_persistent_scan_refuses_after_bounded_retries
 test_process_exit_during_identity_lookup_does_not_refuse

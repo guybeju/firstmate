@@ -324,6 +324,12 @@
 #     `treehouse return` and every folder removal then needs an empty folder,
 #     because treehouse itself stops whatever it finds there. --force overrides
 #     none of this. The children of a forced secondmate get the same rule.
+#     A secondmate's home is looked at the same way, except for its own loop and
+#     listeners, which its records name. After the terminal is closed the home's
+#     own scripts stop them, the loop first because each of its rounds starts
+#     missing listeners. What the mate itself started gets the signals above.
+#     The home must then be empty within 30 seconds, whatever those scripts
+#     report, or the retirement refuses and keeps it.
 #   Fix 3 - sweep abandoned remote job workers. A remote job worker started
 #     from a worktree's own bin/ outlives that worktree's removal without
 #     being reachable by Fix 2, because its working directory is wherever it
@@ -416,7 +422,8 @@ for _teardown_source in \
   fm-wake-lib.sh \
   fm-path-lib.sh \
   fm-lease-lib.sh \
-  fm-folder-programs-lib.sh
+  fm-folder-programs-lib.sh \
+  fm-procevent-lib.sh
 do
   teardown_require_source "$SCRIPT_DIR/$_teardown_source"
 done
@@ -582,6 +589,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 # leases).
 # shellcheck source=bin/fm-lease-lib.sh
 . "$SCRIPT_DIR/fm-lease-lib.sh"
+# shellcheck source=bin/fm-procevent-lib.sh
+. "$SCRIPT_DIR/fm-procevent-lib.sh"
 # Role partition: forced teardown discards work, and the supervision branch
 # never discards anything - only an ordinary landed-work teardown is branch
 # territory (contract: bin/fm-lease-lib.sh).
@@ -2470,6 +2479,12 @@ require_task_programs() {  # <first|late> <dir>...
   return 1
 }
 
+# The same for a secondmate's home, without the home's own loop and listeners.
+require_home_programs() {  # <first|late> <home>
+  fm_fp_leave_out_home "$2"
+  require_task_programs "$1" "$2"
+}
+
 signal_task_programs() {  # <TERM|KILL>
   local pid identity name
   echo "teardown: $1 to programs that $FM_FP_TASK started: $(awk '{ printf "%s ", $1 }' <<< "$FM_FP_OWN")" >&2
@@ -2852,7 +2867,62 @@ EOF
 # quiet, and the home and its records are kept.
 t3code_secondmate_home_shutdown_barrier() {  # <home> <task-id>
   t3code_secondmate_lsof_check "$2" "$1" || return 1
-  stop_task_programs "$1"
+  settle_home_programs "$1"
+}
+
+# --- a home's own loop (script header, Fix 2) ---------------------------------
+
+firstmate_home_loop_lives() {  # <home>
+  local pid
+  pid=$(cat "$1/state/.watch.lock/pid" 2>/dev/null) && fm_pid_alive "$pid"
+}
+
+require_firstmate_home_loop_script() {  # <home> <label>
+  local script="$1/bin/fm-watch-arm.sh"
+  firstmate_home_loop_lives "$1" || return 0
+  [ ! -f "$script" ] || [ -L "$script" ] || [ ! -x "$script" ] || return 0
+  echo "REFUSED: $2 $1 has a live monitoring loop but no usable bin/fm-watch-arm.sh to stop it; restore the home script and rerun teardown" >&2
+  return 1
+}
+
+# The home is named explicitly: with an inherited state folder the script would
+# compare the lock of the home that does this cleanup. Its result decides
+# nothing; settle_home_programs looks at the home itself.
+stop_firstmate_home_loop() {  # <home> <label>
+  require_firstmate_home_loop_script "$1" "$2" || return 1
+  firstmate_home_loop_lives "$1" || return 0
+  env -u FM_STATE_OVERRIDE -u FM_ROOT_OVERRIDE -u FM_CONFIG_OVERRIDE -u STATE \
+    FM_HOME="$1" "$1/bin/fm-watch-arm.sh" --stop >&2 || true
+}
+
+# Waits until no program is left in the home whose terminal is closed. Only the
+# mate's own programs get a signal, and only while nothing else is there.
+settle_home_programs() {  # <home>
+  local deadline=$((SECONDS + 30)) signal=TERM status
+  FM_FP_STOPPED="${FM_FP_STOPPED:+$FM_FP_STOPPED, }the terminal, the monitoring loop and the listeners of this home"
+  FM_FP_FROZEN=1
+  while :; do
+    status=0
+    fm_fp_judge "$1" || status=$?
+    [ "$status" = 2 ] || [ -n "$FM_FP_FOUND" ] || return 0
+    [ "$SECONDS" -lt "$deadline" ] || break
+    if [ "$status" = 0 ] && [ -n "$FM_FP_OWN" ]; then
+      signal_task_programs "$signal"
+      signal=KILL
+    fi
+    sleep 1
+  done
+  fm_fp_refuse_rest "$status" "$1"
+}
+
+stop_firstmate_home_programs() {  # <home> <label> <task-id> <backend>
+  stop_firstmate_home_loop "$1" "$2" || return 1
+  cleanup_firstmate_home_process_events "$1" "$2" || return 1
+  if [ "$4" = t3code ]; then
+    t3code_secondmate_home_shutdown_barrier "$1" "$3"
+  else
+    settle_home_programs "$1"
+  fi
 }
 
 # A pool slot keeps ignored files across `treehouse return`, so a retired home's
@@ -2909,12 +2979,7 @@ remove_firstmate_home() {  # <home> <label> <task-id> <backend>
     { fm_backend_source t3code && fm_backend_t3code_home_env_cleanup "$abs_home_path"; } || return 1
   fi
   process_event_backup=$(snapshot_firstmate_home_process_events "$abs_home_path" "$label") || return 1
-  if ! cleanup_firstmate_home_process_events "$abs_home_path" "$label"; then
-    restore_firstmate_home_process_events "$abs_home_path" "$label" "$process_event_backup" || return $?
-    return 1
-  fi
-  if [ "$backend" = t3code ] \
-    && ! t3code_secondmate_home_shutdown_barrier "$abs_home_path" "$expected_id"; then
+  if ! stop_firstmate_home_programs "$abs_home_path" "$label" "$expected_id" "$backend"; then
     restore_firstmate_home_process_events "$abs_home_path" "$label" "$process_event_backup" || return $?
     return 1
   fi
@@ -3023,7 +3088,8 @@ restore_firstmate_home_process_events() {
   if [ ! -f "$runner" ] || [ -L "$runner" ] || [ ! -x "$runner" ]; then
     runner="$SCRIPT_DIR/fm-procevent.sh"
   fi
-  if ! FM_HOME="$home" FM_ROOT_OVERRIDE="$FM_ROOT" "$runner" reconcile >/dev/null; then
+  if ! env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u STATE \
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$FM_ROOT" "$runner" reconcile >/dev/null; then
     echo "error: process-event restoration could not rearm $label $home; active waits may remain retired; recover registrations from $backup" >&2
     return "$TEARDOWN_PROCEVENT_RESTORE_FAILED"
   fi
@@ -3037,7 +3103,8 @@ cleanup_firstmate_home_process_events() {
     echo "REFUSED: $label $home has process-event state but no sweep-capable bin/fm-procevent.sh; restore the home script and rerun teardown" >&2
     return 1
   fi
-  if ! FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$runner" sweep-home; then
+  if ! env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u STATE \
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$runner" sweep-home; then
     echo "REFUSED: process-event cleanup is incomplete for $label $home; preserving the home, lease, and retirement records for retry" >&2
     return 1
   fi
@@ -3049,12 +3116,14 @@ cleanup_firstmate_home_process_events() {
 
 preflight_firstmate_home_process_events() {
   local home=$1 label=$2 runner="$1/bin/fm-procevent.sh"
+  require_firstmate_home_loop_script "$home" "$label" || return 1
   firstmate_home_has_process_events "$home" || return 0
   if [ ! -f "$runner" ] || [ -L "$runner" ] || [ ! -x "$runner" ]; then
     echo "REFUSED: $label $home has process-event state but no sweep-capable bin/fm-procevent.sh; restore the home script and rerun teardown" >&2
     return 1
   fi
-  if ! FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$runner" sweep-home --preflight >/dev/null; then
+  if ! env -u FM_STATE_OVERRIDE -u FM_CONFIG_OVERRIDE -u STATE \
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$runner" sweep-home --preflight >/dev/null; then
     echo "REFUSED: process-event cleanup cannot safely proceed for $label $home; preserving the home, lease, and retirement records for retry" >&2
     return 1
   fi
@@ -3319,15 +3388,16 @@ preflight_firstmate_home_child_programs() {  # <home>
   for child_meta in "$sub_state"/*.meta; do
     [ -e "$child_meta" ] || continue
     child_id=$(basename "$child_meta" .meta)
-    if [ "$(meta_value "$child_meta" kind)" = secondmate ]; then
-      child_home=$(meta_value "$child_meta" home)
-      [ -n "$child_home" ] || child_home=$(meta_value "$child_meta" worktree)
-      preflight_firstmate_home_child_programs "$child_home" || return 1
-      continue
-    fi
     child_backend=$(fm_backend_of_meta "$child_meta")
     begin_task_programs "$child_id" "$sub_state" "$child_backend" \
       "$(child_terminal_target "$child_meta" "$child_backend")"
+    if [ "$(meta_value "$child_meta" kind)" = secondmate ]; then
+      child_home=$(meta_value "$child_meta" home)
+      [ -n "$child_home" ] || child_home=$(meta_value "$child_meta" worktree)
+      require_home_programs first "$child_home" || return 1
+      preflight_firstmate_home_child_programs "$child_home" || return 1
+      continue
+    fi
     require_task_programs first "$(child_program_worktree "$child_meta" "$child_id")" \
       "$(meta_value "$child_meta" tasktmp)" || return 1
   done
@@ -3481,7 +3551,9 @@ preflight_firstmate_home_herdr_children() {  # <home>
 # task's records deliberately AND continuing is actually reachable: the
 # worktree is already returned by then and nothing after it needs the backend
 # that could not close.
-# It is 0 everywhere else. The Orca site refuses under --force too, because
+# For a secondmate it is 0 there too: its home's loop is stopped and its home
+# removed only after its terminal is confirmed closed. It is 0 everywhere else.
+# The Orca site refuses under --force too, because
 # the step immediately after it removes the Orca worktree through the same CLI
 # whose absence is the only thing that arm ever reports, so a forced continue
 # would die there having removed nothing while this message claimed otherwise.
@@ -3516,6 +3588,7 @@ cleanup_firstmate_home_children() {
   local -a child_folders
   # Each level of homes works on one task at a time; its caller's stays intact.
   local FM_FP_TASK FM_FP_POLICY FM_FP_TASK_START FM_FP_ROOT FM_FP_SNAPSHOT FM_FP_FROZEN FM_FP_STOPPED
+  local FM_FP_LEFT_ROOTS FM_FP_LEFT_OUT
   sub_state="$home/state"
   [ -d "$sub_state" ] || return 0
   for child_meta in "$sub_state"/*.meta; do
@@ -3537,6 +3610,9 @@ cleanup_firstmate_home_children() {
     if [ "$child_kind" != secondmate ]; then
       child_folders=("$(child_program_worktree "$child_meta" "$child_id")" "$(meta_value "$child_meta" tasktmp)")
       require_task_programs late "${child_folders[@]}" || return "$TEARDOWN_FOLDER_IN_USE"
+    else
+      child_home=$(meta_value "$child_meta" home)
+      require_home_programs late "${child_home:-$child_wt}" || return "$TEARDOWN_FOLDER_IN_USE"
     fi
     if [ -n "$child_t" ]; then
       if [ "$child_backend" = herdr ]; then
@@ -3718,10 +3794,12 @@ fi
 
 if [ "$KIND" = secondmate ]; then
   preflight_firstmate_home_process_event_tree "$HOME_PATH" "secondmate home" || exit 1
+  [ "$FORCE" != "--force" ] || preflight_firstmate_home_child_programs "$HOME_PATH" || exit 1
+  begin_task_programs "$ID" "$STATE" "$BACKEND" "$T"
+  require_home_programs first "$HOME_PATH" || exit 1
 fi
 
 if [ "$KIND" = secondmate ] && [ "$FORCE" = "--force" ]; then
-  preflight_firstmate_home_child_programs "$HOME_PATH" || exit 1
   cleanup_firstmate_home_children "$HOME_PATH" || {
     rc=$?
     [ "$rc" != "$TEARDOWN_FOLDER_IN_USE" ] || rc=1
@@ -3838,8 +3916,10 @@ fi
 # to another task is not one of them: its programs are neither named nor counted.
 TASK_FOLDERS=("$TASK_TMP")
 ! teardown_owns_worktree || TASK_FOLDERS=("$WT" "$TASK_TMP")
-begin_task_programs "$ID" "$STATE" "$BACKEND" "$T"
-[ "$KIND" = secondmate ] || require_task_programs first "${TASK_FOLDERS[@]}" || exit 1
+if [ "$KIND" != secondmate ]; then
+  begin_task_programs "$ID" "$STATE" "$BACKEND" "$T"
+  require_task_programs first "${TASK_FOLDERS[@]}" || exit 1
+fi
 
 # The initial landed/discard-work checks above have passed (or --force skipped
 # them). Fix 1 and Fix 2 (see script header) run here, unconditionally on
@@ -3894,7 +3974,9 @@ if [ "$BACKEND" = herdr ] \
 fi
 
 # The close ends the terminal, and with it the way to tell what it started.
-if [ "$BACKEND" = herdr ] && [ "$KIND" != secondmate ]; then
+if [ "$BACKEND:$KIND" = herdr:secondmate ]; then
+  require_home_programs late "$HOME_PATH" || exit 1
+elif [ "$BACKEND" = herdr ]; then
   require_task_programs late "${TASK_FOLDERS[@]}" || exit 1
 fi
 
@@ -4122,10 +4204,13 @@ elif [ -d "$WT" ] && [ "$KIND" != secondmate ]; then
   fm_treehouse_slot_owner_release "$WT" "$ID"
 fi
 
+if [ "$KIND" = secondmate ] && [ "$BACKEND" != herdr ]; then
+  require_home_programs late "$HOME_PATH" || exit 1
+fi
 if [ "$BACKEND" = rex ] && [ "$KIND" = secondmate ] && [ "$TEARDOWN_WINDOWLESS" != 1 ]; then
   ( unset FM_ROOT_OVERRIDE; FM_HOME="$HOME_PATH" FM_ROOT="$HOME_PATH" STATE="$HOME_PATH/state" \
     fm_backend_kill "$BACKEND" "$T" "" "fm-$ID" ) \
-    || endpoint_close_refusal "$ID" "$BACKEND" "$T" 1 || exit 1
+    || endpoint_close_refusal "$ID" "$BACKEND" "$T" 0 || exit 1
 elif [ "$BACKEND" != orca ] && [ "$BACKEND" != t3code ] && [ "$BACKEND" != herdr ] && [ "$TEARDOWN_WINDOWLESS" != 1 ]; then
   # Undo Firstmate's own opt-in Rex attention mark, progress, and tint first
   # (bin/fm-rex-marks.sh), so a pane the close cannot reach is not left showing
@@ -4134,7 +4219,7 @@ elif [ "$BACKEND" != orca ] && [ "$BACKEND" != t3code ] && [ "$BACKEND" != herdr
     FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-rex-marks.sh" clear "$ID" >/dev/null 2>&1 || true
   fi
   fm_backend_kill "$BACKEND" "$T" "$(meta_value "$META" zellij_tab_id)" "fm-$ID" \
-    || endpoint_close_refusal "$ID" "$BACKEND" "$T" 1 || exit 1
+    || endpoint_close_refusal "$ID" "$BACKEND" "$T" "$([ "$KIND" = secondmate ] && echo 0 || echo 1)" || exit 1
 fi
 if [ "$KIND" != secondmate ]; then
   if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \

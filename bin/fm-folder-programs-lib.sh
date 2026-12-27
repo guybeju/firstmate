@@ -18,6 +18,12 @@
 # such a program: nothing readable tells it from a browser the worker opened.
 # Policy `folder` (T3 only, docs/t3code-backend.md) asks for signs 1 and 3.
 #
+# A secondmate's home also holds the home's own loop and listeners, which are
+# detached on purpose and end through their own scripts. fm_fp_leave_out_home
+# leaves them out of the judgement by the records of that home: they do not
+# count against the cleanup and are never named as programs to stop. Signs 3
+# and 4 hold for them too.
+#
 # The terminal process is refused when it has no controlling terminal or is an
 # ancestor of the caller: the service manager and a terminal server would
 # otherwise turn every orphan into a descendant.
@@ -31,10 +37,14 @@
 # Use:
 #   fm_fp_begin <task-id> <spawn_gen> <terminal|folder>
 #   fm_fp_set_root <pid> [<identity>]
+#   fm_fp_leave_out_home <home>   needs fm-pr-lib.sh, fm-wake-lib.sh and
+#                                 fm-procevent-lib.sh from the caller
 #   fm_fp_judge <dir>...          0 all may be stopped, 1 some may not, 2 unreadable
 #   fm_fp_wait_empty <dir>...     0 once no program is left there
 #   fm_fp_refuse <first|late> <judge-status> <dir>...   the message, on stderr
 #   fm_fp_require_empty <dir>...  fm_fp_wait_empty, or the late message
+#   fm_fp_refuse_rest <judge-status> <dir>...   the late message about whatever
+#                                 the last look found
 #   fm_fp_return_slot <task-id> <from-dir> <slot>   for a start that failed
 #   fm_fp_return_by_hand <from-dir> <slot>          the command, for a message
 # This file sends no signal itself; bin/fm-teardown.sh does, on what fm_fp_judge
@@ -47,6 +57,8 @@ fm_fp_begin() {  # <task-id> <spawn_gen> <terminal|folder>
   FM_FP_POLICY=$3
   FM_FP_ROOT=
   FM_FP_SNAPSHOT=
+  FM_FP_LEFT_ROOTS=
+  FM_FP_LEFT_OUT=
   FM_FP_FROZEN=0
   FM_FP_STOPPED=
   FM_FP_FOUND=
@@ -127,15 +139,13 @@ fm_fp_set_root() {  # <pid> [<identity>]
   FM_FP_ROOT="$1 $identity"
 }
 
-# Add the terminal process and its live descendants to the snapshot. Once the
-# terminal is gone, or a signal was sent, the snapshot only ages.
-fm_fp_refresh_snapshot() {
-  local root table pids pid identity
-  [ -n "$FM_FP_ROOT" ] && [ "$FM_FP_FROZEN" = 0 ] || return 0
-  root=${FM_FP_ROOT%% *}
-  fm_fp_same "$root" "${FM_FP_ROOT#* }" || return 0
+# "<pid> <identity>" of a process and its live descendants, or nothing once the
+# process is gone.
+fm_fp_tree() {  # <pid> <identity>
+  local table pids pid identity
+  fm_fp_same "$1" "$2" || return 0
   table=$(ps -A -o pid=,ppid= 2>/dev/null) || return 0
-  pids=$(awk -v root="$root" '
+  pids=$(awk -v root="$1" '
     { parent[$1] = $2 }
     END {
       for (pid in parent) {
@@ -146,9 +156,87 @@ fm_fp_refresh_snapshot() {
     }' <<< "$table") || return 0
   for pid in $pids; do
     identity=$(fm_fp_identity "$pid") || continue
-    fm_fp_list_has "$FM_FP_SNAPSHOT" "$pid $identity" \
-      || FM_FP_SNAPSHOT="$FM_FP_SNAPSHOT$pid $identity"$'\n'
+    printf '%s %s\n' "$pid" "$identity"
   done
+}
+
+fm_fp_merge() {  # <list> <list>
+  printf '%s\n' "$1" "$2" | sed '/^$/d' | sort -u
+}
+
+# Once the terminal is gone, or a signal was sent, the snapshot only ages.
+fm_fp_refresh_snapshot() {
+  [ -n "$FM_FP_ROOT" ] && [ "$FM_FP_FROZEN" = 0 ] || return 0
+  FM_FP_SNAPSHOT=$(fm_fp_merge "$FM_FP_SNAPSHOT" "$(fm_fp_tree "${FM_FP_ROOT%% *}" "${FM_FP_ROOT#* }")")
+}
+
+# --- a home's own loop and listeners -----------------------------------------
+
+fm_fp_refresh_left_out() {
+  local pid identity
+  while read -r pid identity; do
+    [ -z "$pid" ] || FM_FP_LEFT_OUT=$(fm_fp_merge "$FM_FP_LEFT_OUT" "$(fm_fp_tree "$pid" "$identity")")
+  done <<< "$FM_FP_LEFT_ROOTS"
+}
+
+fm_fp_leave_out() {  # <pid> <identity>
+  FM_FP_LEFT_ROOTS=$(fm_fp_merge "$FM_FP_LEFT_ROOTS" "$1 $2")
+}
+
+# The arguments of a bash script, when the process runs exactly that script.
+fm_fp_script_args() {  # <command-line> <script>
+  local shell=${1%% *} rest=${1#* }
+  [ "${shell##*/}" = bash ] || return 1
+  case "$rest" in "$2") return 0 ;; "$2 "*) printf '%s\n' "${rest#"$2 "}" ;; *) return 1 ;; esac
+}
+
+# The loop that the home's lock names, and the script right above it.
+fm_fp_leave_out_loop() {  # <home>
+  local pid identity parent
+  pid=$(cat "$1/state/.watch.lock/pid" 2>/dev/null) || return 0
+  identity=$(fm_fp_identity "$pid") || return 0
+  fm_watcher_lock_matches_pid "$1/state" "$1/bin/fm-watch.sh" "$pid" "$1" || return 0
+  parent=$(ps -p "$pid" -o ppid= 2>/dev/null) || return 0
+  parent=${parent//[[:space:]]/}
+  fm_fp_leave_out "$pid" "$identity"
+  identity=$(fm_fp_identity "$parent") || return 0
+  ! fm_fp_script_args "$(ps -ww -p "$parent" -o args= 2>/dev/null)" "$1/bin/fm-watch-arm.sh" >/dev/null \
+    || fm_fp_leave_out "$parent" "$identity"
+}
+
+# Each runner whose claim names this home, and the guard that names exactly
+# that runner.
+fm_fp_leave_out_listeners() {  # <home>
+  local state claim id runner identity pid args table
+  state=$(fm_procevent_state_root_resolve "$1/state") || return 0
+  table=$(ps -ww -A -o pid=,args= 2>/dev/null | awk 'index($0, " _owner-watchdog ")') || table=
+  for claim in "$(fm_procevent_claim_root)"/*.claim; do
+    id=${claim##*/}
+    id=${id%.claim}
+    fm_procevent_claim_load_locked "$id" 2>/dev/null || continue
+    fm_procevent_claim_owned_by_state "$state" "$1" || continue
+    runner=$FM_PROCEVENT_CLAIM_PID
+    identity=$(fm_fp_identity "$runner") || continue
+    fm_procevent_pid_state "$runner" "$FM_PROCEVENT_CLAIM_IDENTITY" || continue
+    fm_fp_leave_out "$runner" "$identity"
+    while read -r pid args; do
+      args=$(fm_fp_script_args "$args" "$1/bin/fm-procevent.sh") || continue
+      case "$args" in
+        "_owner-watchdog $id $runner $FM_PROCEVENT_CLAIM_IDENTITY $state/procevent/.owner-guard-ready."*)
+          identity=$(fm_fp_identity "$pid") || continue
+          fm_fp_leave_out "$pid" "$identity"
+          ;;
+      esac
+    done <<< "$table"
+  done
+}
+
+# Adds what the home's records name now; a loop ends and starts again often.
+fm_fp_leave_out_home() {  # <home>
+  local home
+  home=$(cd "$1" 2>/dev/null && pwd -P) || return 0
+  fm_fp_leave_out_loop "$home"
+  fm_fp_leave_out_listeners "$home"
 }
 
 # --- sign 1: the folder ------------------------------------------------------
@@ -293,8 +381,9 @@ fm_fp_is_detached_server() {  # <pid>; 0 yes, 1 no, 2 unreadable
 
 # Prints why the process may not be stopped, or nothing when it may.
 fm_fp_objection() {  # <pid> <identity>
-  local sign=0
-  if [ "$FM_FP_POLICY" = terminal ] && ! fm_fp_list_has "$FM_FP_SNAPSHOT" "$1 $2"; then
+  local sign=0 left_out=0
+  ! fm_fp_list_has "$FM_FP_LEFT_OUT" "$1 $2" || left_out=1
+  if [ "$FM_FP_POLICY$left_out" = terminal0 ] && ! fm_fp_list_has "$FM_FP_SNAPSHOT" "$1 $2"; then
     printf "not shown to come from this task's terminal\n"
     return 0
   fi
@@ -303,7 +392,7 @@ fm_fp_objection() {  # <pid> <identity>
     0) printf 'connected to a display\n'; return 0 ;;
     2) printf 'its connections cannot be read\n'; return 0 ;;
   esac
-  [ "$FM_FP_POLICY" = terminal ] || return 0
+  [ "$FM_FP_POLICY$left_out" != folder0 ] || return 0
   sign=0
   fm_fp_is_detached_server "$1" || sign=$?
   case "$sign" in
@@ -316,7 +405,8 @@ fm_fp_exists() {  # <pid>
   [ -e "${FM_PROC_ROOT_OVERRIDE:-/proc}/$1" ] || ps -p "$1" -o pid= >/dev/null 2>&1
 }
 
-# FM_FP_OWN gets "<pid> <identity>" lines, FM_FP_FOREIGN "<pid> <objection>".
+# FM_FP_OWN gets "<pid> <identity>" lines, FM_FP_FOREIGN "<pid> <objection>". A
+# program of the home itself that shows no sign against it is in neither.
 fm_fp_judge() {  # <dir>...
   local pid identity objection
   FM_FP_OWN=
@@ -325,6 +415,7 @@ fm_fp_judge() {  # <dir>...
   # After the scan, so a child born in between is in the snapshot, and also for
   # an empty folder: a descendant may enter it later.
   fm_fp_refresh_snapshot
+  fm_fp_refresh_left_out
   [ -n "$FM_FP_FOUND" ] || return 0
   fm_fp_read_connections
   for pid in $FM_FP_FOUND; do
@@ -334,7 +425,8 @@ fm_fp_judge() {  # <dir>...
       objection='its start time cannot be read'
     fi
     if [ -z "$objection" ]; then
-      FM_FP_OWN="$FM_FP_OWN$pid $identity"$'\n'
+      fm_fp_list_has "$FM_FP_LEFT_OUT" "$pid $identity" \
+        || FM_FP_OWN="$FM_FP_OWN$pid $identity"$'\n'
     elif fm_fp_exists "$pid"; then
       FM_FP_FOREIGN="$FM_FP_FOREIGN$pid $objection"$'\n'
     fi
@@ -428,9 +520,14 @@ fm_fp_refuse() {  # <first|late> <judge-status> <dir>...
 }
 
 fm_fp_require_empty() {  # <dir>...
-  local status=0 pid
+  local status=0
   fm_fp_wait_empty "$@" || status=$?
-  [ "$status" != 0 ] || return 0
+  [ "$status" = 0 ] || fm_fp_refuse_rest "$status" "$@"
+}
+
+fm_fp_refuse_rest() {  # <judge-status> <dir>...; always fails
+  local status=$1 pid
+  shift
   FM_FP_FOREIGN=
   for pid in $FM_FP_FOUND; do
     FM_FP_FOREIGN="$FM_FP_FOREIGN$pid still in the folder"$'\n'

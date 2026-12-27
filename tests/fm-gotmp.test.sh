@@ -72,6 +72,7 @@ SH
   ln -s "$ROOT/bin/fm-lease-lib.sh" "$fake/bin/fm-lease-lib.sh"
   # fm-folder-programs-lib.sh: teardown asks it which programs it may stop.
   ln -s "$ROOT/bin/fm-folder-programs-lib.sh" "$fake/bin/fm-folder-programs-lib.sh"
+  ln -s "$ROOT/bin/fm-procevent-lib.sh" "$fake/bin/fm-procevent-lib.sh"
   # Lifecycle serialization, status presentation retirement, and shared adapter
   # ownership are sourced by teardown.
   ln -s "$ROOT/bin/fm-control-lib.sh" "$fake/bin/fm-control-lib.sh"
@@ -190,6 +191,7 @@ SH
   ln -s "$ROOT/bin/fm-lease-lib.sh" "$fake/bin/fm-lease-lib.sh"
   # fm-folder-programs-lib.sh: teardown asks it which programs it may stop.
   ln -s "$ROOT/bin/fm-folder-programs-lib.sh" "$fake/bin/fm-folder-programs-lib.sh"
+  ln -s "$ROOT/bin/fm-procevent-lib.sh" "$fake/bin/fm-procevent-lib.sh"
   ln -s "$ROOT/bin/fm-control-lib.sh" "$fake/bin/fm-control-lib.sh"
   ln -s "$ROOT/bin/fm-classify-lib.sh" "$fake/bin/fm-classify-lib.sh"
   # fm-timeout-lib.sh: the shared hard bound fm-classify-lib.sh sources for the
