@@ -1285,10 +1285,6 @@ github_checks_not_green() {
   ' 2>/dev/null || return 1
 }
 
-# Pre-merge conditions from a live PR view, base requirements, and head producers.
-# Sets FM_PR_MERGE_HEAD to the verified head on success. Returns 3, rather than
-# the usual 1, when mergeable=UNKNOWN is the only failing condition, so the
-# caller can retry a still-computing mergeability read instead of refusing.
 # Say what was verified, and set FM_PR_GITHUB_CHECKS for the line of a merge
 # without a task. An empty list of checks is told apart only there.
 FM_PR_GITHUB_CHECKS=
@@ -1303,6 +1299,10 @@ github_report_verified() {  # <view json> <head>
     "$URL" "$2" >&2
 }
 
+# Pre-merge conditions from a live PR view, base requirements, and head producers.
+# Sets FM_PR_MERGE_HEAD to the verified head on success. Returns 3, rather than
+# the usual 1, when mergeable=UNKNOWN is the only failing condition, so the
+# caller can retry a still-computing mergeability read instead of refusing.
 github_verify_mergeable() {
   local json fields line red failed name covered missing unreported producers pending
   local total=0 named=0 refusals='' mergeable_refusal=''
