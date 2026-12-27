@@ -3253,7 +3253,7 @@ test_secondmate_merge_reports_on_the_local_route() {
   local case_dir parent_status url
   url=https://github.com/example/repo/pull/62
   case_dir=$(make_home_case secondmate-merge-local local "$TMP_ROOT/secondmate-merge-local/parent")
-  mkdir -p "$TMP_ROOT/secondmate-merge-local/parent/state"
+  mkdir -p "$TMP_ROOT/secondmate-merge-local/parent/state" "$TMP_ROOT/secondmate-merge-local/parent/data"
   add_gh_mocks "$case_dir" 6666666666666666666666666666666666666666
   : >"$case_dir/gh-axi.log"
   parent_status="$TMP_ROOT/secondmate-merge-local/parent/state/mate-x.status"
@@ -3468,14 +3468,15 @@ SH
   pass "an uncommitted marker retry preserves at least one durable outcome"
 }
 
-test_secondmate_without_parent_binding_is_loud() {
+test_secondmate_without_parent_binding_refuses() {
   local case_dir rc url
   url=https://github.com/example/repo/pull/65
   case_dir=$(make_home_case unbound-secondmate)
   add_gh_mocks "$case_dir" 8888888888888888888888888888888888888888
   : >"$case_dir/gh-axi.log"
-  # A secondmate identity with no parent binding: exactly the seeding gap that
-  # let three real merges land in silence.
+  # A secondmate identity with no parent binding: the homes above it, and the
+  # watches that they keep, cannot be found from here. That a landed merge which
+  # cannot be reported upward says so is pinned in fm-pr-merge-watches.test.sh.
   printf '%s\n' mate-x >"$case_dir/home/.fm-secondmate-home"
 
   set +e
@@ -3484,12 +3485,13 @@ test_secondmate_without_parent_binding_is_loud() {
   rc=$?
   set -e
 
-  expect_code 0 "$rc" "unbound-secondmate: the merge itself landed and must not be reported as failed"
-  assert_grep 'could not report it upward' "$case_dir/stderr" \
-    "unbound-secondmate: a merge that could not be reported upward said nothing about it"
+  expect_code 1 "$rc" "unbound-secondmate: a home that lost its parent binding must refuse"
+  assert_no_grep 'pr merge' "$case_dir/gh.log" "unbound-secondmate: gh pr merge ran"
+  assert_grep 'lost its parent file .fm-secondmate-parent' "$case_dir/stderr" \
+    "unbound-secondmate: the refusal does not name what is missing"
   assert_absent "$case_dir/state/.wake-queue" \
     "unbound-secondmate: a secondmate home fell back to the main-home record"
-  pass "a secondmate home that cannot report upward says so instead of merging in silence"
+  pass "a secondmate home that lost its parent binding refuses to merge"
 }
 
 test_github_behind_update_refuses_concurrent_head_change() {
@@ -5542,7 +5544,7 @@ test_main_home_merge_leaves_a_durable_wake
 test_queued_github_merge_leaves_the_poll_armed
 test_distinct_merged_prs_keep_distinct_wakes
 test_uncommitted_marker_retry_is_never_silent
-test_secondmate_without_parent_binding_is_loud
+test_secondmate_without_parent_binding_refuses
 test_absent_backlog_still_merges
 test_unreadable_backlog_refuses_the_merge
 test_unreadable_backend_config_refuses_the_merge

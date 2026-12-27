@@ -1,6 +1,6 @@
 ---
 name: standing-watches
-description: Load before recording, changing, or retiring a standing watch, on any `watches:` line from the `watches` check, and before clearing a hit or working on a `watch-` backlog row.
+description: Load before recording, changing, or retiring a standing watch, on any `watches:` line from the `watches` check, when a merge is refused because of a watch, and before clearing a hit or working on a `watch-` backlog row.
 user-invocable: false
 metadata:
   internal: true
@@ -38,6 +38,19 @@ A line that says work is left for the next run needs nothing, unless it keeps co
 While 20 hits of open pull requests of one watch are uncleared, later open pull requests wait and are not listed, so clear those hits first, with `--hit` for a pull request that was closed unmerged.
 `--hit` also closes the hit of a pull request that GitHub answers with 404, which is safe because it clears no head, so a later landing is still compared.
 When the watch no longer finds its last compared commit on the branch, the history was rewritten: read the branch, then drop the trigger and add it again with `edit`.
+
+## When a merge is refused
+
+The refusal names the watch, the trigger, the pull request's head, the changed files, and the home that keeps the watch.
+
+1. For a watch of this home, read the change at that head and clear the pull request as above, whether or not the check has written a hit down.
+2. For a watch of another home, ask that home for a read of this pull request at that head, and wait for its answer.
+3. Merge again after the clear.
+   A new commit, a rebase, or an updated branch makes a new head, which needs a new read.
+4. When a record, a home, or the list of changed files cannot be read, have the home that the message names repair it; no flag lets such a merge through.
+
+`--allow-watch` is for a session in which the captain's own message names that pull request and that watch; `bin/fm-pr-merge.sh`'s header owns the rule.
+The file that switches the refusal off is created only on the captain's word, never to get past a refusal.
 
 ## Who may clear it
 

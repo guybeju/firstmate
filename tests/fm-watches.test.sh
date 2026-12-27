@@ -472,7 +472,7 @@ test_s1_every_home_and_always_the_own_one_is_read() {
   pass "S1: own records are always read, and a home nobody else reads may not add or arm"
 }
 
-test_r3_a_home_that_lost_its_parent_may_not_add_or_arm() {
+test_r3_a_home_that_lost_its_parent_may_not_add_edit_or_arm() {
   local main lost child away
   local -a add=(--title T --then L --review 2027-01-31 --person P)
   main=$(new_home r3-main by-hand)
@@ -487,10 +487,18 @@ test_r3_a_home_that_lost_its_parent_may_not_add_or_arm() {
   refused "lost its parent" "$lost" arm
   assert_absent "$lost/state/watches.check.sh" "a home without its parent was armed"
   refused "lost its parent" "$child" add w1 "${add[@]}"
+  RUN=keeper refused "lost its parent" "$child" edit before --then other
+  # The home can still look at and work on what it has.
+  ok "$child" hit before --trigger 1 --text "it happened"
+  ok "$child" list
+  assert_contains "$OUT" "watch before: " "list hides the records of a home that lost its way up"
+  check "$child"
+  assert_not_contains "$OUT" "cannot" "the check stopped in a home that lost its way up"
+  keeper_ok "$child" clear before --hit 1 --read --text fine
   printf 'schema=fm-secondmate-parent.v1\nroute=remote\n' > "$away/.fm-secondmate-parent"
   printf 'away\n' > "$away/.fm-secondmate-home"
   ok "$away" add w1 "${add[@]}"
-  pass "R3: a home whose way to the top home is broken may not add or arm; a remote parent is fine"
+  pass "R3: a home whose way to the top home is broken may not add, edit or arm, but still lists, checks and clears; a remote parent is fine"
 }
 
 test_a_broken_record_anywhere_is_named() {
@@ -1317,7 +1325,7 @@ test_skipped_homes_are_named_and_forge_calls_only_read() {
   ok "$home" list
   assert_contains "$OUT" "not seen from here: far" "list hides the homes it cannot see"
   ok "$home" --help
-  assert_contains "$OUT" "it blocks no merge yet" "the help does not say what is missing"
+  assert_contains "$OUT" "it stops only a merge through bin/fm-pr-merge.sh" "the help does not say what is missing"
   assert_no_grep BAD "$GH_DIR/all" "a forge call was not a plain GET"
   assert_grep "api --method GET --hostname github.com repos/acme/widgets/" "$GH_DIR/all" "no forge call was recorded"
   pass "list names the homes it cannot see, and every forge call was a GET"
@@ -1337,7 +1345,7 @@ else
     test_s2_paths_are_compared_as_text \
     test_match_results_are_told_apart \
     test_s1_every_home_and_always_the_own_one_is_read \
-    test_r3_a_home_that_lost_its_parent_may_not_add_or_arm \
+    test_r3_a_home_that_lost_its_parent_may_not_add_edit_or_arm \
     test_a_broken_record_anywhere_is_named \
     test_s8_writer_keeps_the_readers_limits \
     test_add_writes_a_private_record_and_one_row \

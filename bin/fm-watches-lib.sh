@@ -64,8 +64,10 @@ FM_WATCHES_RECORD=
 FM_WATCHES_RECORDS=
 FM_WATCHES_IDS=()
 FM_WATCHES_SKIPPED=()
+FM_WATCHES_TOP=
 FM_WATCHES_RESULT=
 FM_WATCHES_MATCHES='[]'
+FM_WATCHES_COVERING=0
 FM_WATCHES_PR_STATE=
 FM_WATCHES_PR_HEAD=
 FM_WATCHES_PR_BASE=
@@ -236,6 +238,7 @@ _fm_watches_add_home() {  # <home> <data-dir>
     file="$data/watches/$id.json"
     fm_watches_record_read "$file" "$id" || {
       FM_WATCHES_ERROR="watch record $(fm_watches_quote "$file" 4096) cannot be used: $FM_WATCHES_ERROR"
+      FM_WATCHES_ERROR+="; its home can check it with: bin/fm-watches.sh list"
       return 1
     }
     FM_WATCHES_RECORDS+="${start%\}},\"record\":$FM_WATCHES_RECORD}"$'\n'
@@ -259,10 +262,15 @@ fm_watches_within_limits() {  # <record-lines>
 # the walk names a home its parent does not list only as a state directory.
 # FM_WATCHES_SKIPPED names what cannot be seen from here: remote homes, and a
 # parent on another machine. Returns 1 with FM_WATCHES_ERROR when a home, a
-# folder or a record cannot be read, since such a record may be about anything.
+# folder or a record cannot be read, or the way to the top home is lost, since
+# what cannot be read may be about anything.
 fm_watches_read_all() {
   local own="${FM_DATA_OVERRIDE:-$FM_HOME/data}" state home
   FM_WATCHES_RECORDS=
+  fm_watches_top_home || {
+    FM_WATCHES_ERROR="the watches of this machine cannot be listed: $FM_WATCHES_ERROR"
+    return 1
+  }
   fm_watches_skipped || return 1
   _fm_watches_add_home "$FM_HOME" "$own" || return 1
   for state in "${FM_LOCAL_FIRSTMATE_STATES[@]:1}"; do
@@ -277,7 +285,7 @@ fm_watches_skipped() {
   local root
   FM_WATCHES_SKIPPED=()
   if ! fm_local_firstmate_state_dirs "$FM_HOME/state"; then
-    FM_WATCHES_ERROR="the homes of this machine cannot be listed: $FM_LOCAL_FIRSTMATE_ERROR"
+    FM_WATCHES_ERROR="the watches of this machine cannot be listed: $FM_LOCAL_FIRSTMATE_ERROR"
     return 1
   fi
   FM_WATCHES_SKIPPED=(${FM_LOCAL_FIRSTMATE_SKIPPED[@]+"${FM_LOCAL_FIRSTMATE_SKIPPED[@]}"})
@@ -285,19 +293,35 @@ fm_watches_skipped() {
   [ ! -e "$root/.fm-secondmate-parent" ] || FM_WATCHES_SKIPPED+=("the parent home on another machine")
 }
 
+# Set FM_WATCHES_TOP to the top home of this machine: this home, or the last one
+# above it here. A home whose parent is on another machine is one. A secondmate
+# home without its parent file is none, whether it is this home or one above it:
+# the homes above it are there, and cannot be found. Returns 1 with FM_WATCHES_ERROR.
+fm_watches_top_home() {
+  local root
+  FM_WATCHES_TOP=
+  FM_WATCHES_ERROR="cannot resolve the root Firstmate home"
+  root=$(fm_firstmate_root_home "$FM_HOME") || return 1
+  if { [ -e "$root/.fm-secondmate-home" ] || [ -L "$root/.fm-secondmate-home" ]; } \
+    && [ ! -e "$root/.fm-secondmate-parent" ]; then
+    FM_WATCHES_ERROR="the secondmate home $(fm_watches_quote "$root" 4096) lost its parent file"
+    FM_WATCHES_ERROR+=" .fm-secondmate-parent; its parent home writes that file back by seeding the home"
+    FM_WATCHES_ERROR+=" again (bin/fm-home-seed.sh, or bin/fm-remote-home-seed.sh for a home on another machine)"
+    return 1
+  fi
+  FM_WATCHES_TOP=$root
+  FM_WATCHES_ERROR=
+}
+
 # 0 when the other homes of this machine read this home's records: it is the top
-# home, or the registry chain below the top home lists it. A secondmate home
-# without its parent file is no top home, whether it is this one or one above it;
-# one whose parent is on another machine is the top home of this machine.
+# home, or the registry chain below the top home lists it.
 fm_watches_home_listed() {
   local root state
-  FM_WATCHES_ERROR="the homes of this machine cannot be listed"
-  root=$(fm_firstmate_root_home "$FM_HOME") || return 1
-  if [ -e "$root/.fm-secondmate-home" ] || [ -L "$root/.fm-secondmate-home" ]; then
-    FM_WATCHES_ERROR="the secondmate home $(fm_watches_quote "$root" 4096) lost its parent file"
-    FM_WATCHES_ERROR+=", so no home above it would read these watches"
-    [ -e "$root/.fm-secondmate-parent" ] || return 1
-  fi
+  fm_watches_top_home || {
+    FM_WATCHES_ERROR+="; until then no other home would read these watches"
+    return 1
+  }
+  root=$FM_WATCHES_TOP
   [ ! "$root" -ef "$FM_HOME" ] || return 0
   FM_WATCHES_ERROR="the homes of this machine cannot be listed"
   fm_local_firstmate_state_dirs "$root/state" || {
@@ -318,13 +342,16 @@ fm_watches_home_listed() {
 #   files-needed  a paths trigger covers the branch, and <files> was not given
 #   no-match      the change touches nothing that is watched
 #   match         FM_WATCHES_MATCHES lists [{home, dir, id, k, kind, files[],
-#                 cleared}]; cleared is true when that trigger is cleared at <head>
+#                 cleared, last}]; cleared is true when that trigger is cleared at
+#                 <head>, and last is the head of its last clear for this PR, or null
 #   unreadable    the comparison failed, with FM_WATCHES_ERROR
 # Returns 1 only for unreadable. A person trigger matches a PR its hits name.
+# FM_WATCHES_COVERING is the number of watches with a paths trigger on the branch.
 fm_watches_match() {  # <record-lines> <repo> <branch> <pr-url> <head> <files>
   local records=$1 repo=$2 branch=$3 pr=$4 head=$5 files=${6:-} answer
   FM_WATCHES_RESULT=unreadable
   FM_WATCHES_MATCHES='[]'
+  FM_WATCHES_COVERING=0
   FM_WATCHES_ERROR="the watched paths could not be compared"
   answer=$(printf '%s' "$records" | jq -cs --arg repo "$repo" --arg branch "$branch" --arg pr "$pr" \
     --arg head "$head" --argjson listed "$([ -n "$files" ] && echo true || echo false)" \
@@ -344,14 +371,18 @@ fm_watches_match() {  # <record-lines> <repo> <branch> <pr-url> <head> <files>
             else select($pr != "" and any($r.hits[]; .k == $t.k and (.pr | same($pr))))
               | {files: [], covers: false} end
           | . + {home: $home.home, dir: $home.dir, id: $r.id, k: $t.k, kind: $t.kind,
-                 cleared: ($r | cleared($pr; $head; $t.k))} ] as $about
+                 cleared: ($r | cleared($pr; $head; $t.k)),
+                 last: ([$r.clears[] | select((.pr | same($pr)) and any(.k[]; . == $t.k)) | .head]
+                        | last)} ] as $about
       | [ $about[] | select((.covers | not) or (.files | length) > 0) | del(.covers) ] as $matches
       | {result: (if $about == [] then "no-record"
                   elif ($listed | not) and any($about[]; .covers) then "files-needed"
                   elif $matches == [] then "no-match" else "match" end),
+         covering: ([$about[] | select(.covers) | [.dir, .id]] | unique | length),
          matches: $matches}' 2>/dev/null) || return 1
-  FM_WATCHES_RESULT=$(jq -r .result <<< "$answer")
-  FM_WATCHES_MATCHES=$(jq -c .matches <<< "$answer")
+  FM_WATCHES_MATCHES=$(jq -c .matches <<< "$answer") || return 1
+  FM_WATCHES_COVERING=$(jq -r .covering <<< "$answer") || return 1
+  FM_WATCHES_RESULT=$(jq -r .result <<< "$answer") || return 1
   FM_WATCHES_ERROR=
 }
 
@@ -390,7 +421,7 @@ fm_watches_pr_read() {  # <repo> <number>
 # list counts only when the PR, read after it, has as many changed files, and
 # still has <head> and <base>.
 fm_watches_pr_files() {  # <repo> <number> <head> <base> <out>
-  local short="the changed files of https://$1/pull/$2 could not be read in full"
+  local short="the changed files of https://$1/pull/$2 could not be read in full" got
   FM_WATCHES_ERROR=$short
   fm_watches_get "repos/${1#*/}/pulls/$2/files?per_page=100" \
     '[.[] | {filename, previous_filename}]' --paginate > "$5.pages" || return 1
@@ -398,6 +429,8 @@ fm_watches_pr_files() {  # <repo> <number> <head> <base> <out>
   fm_watches_pr_read "$1" "$2" || return 1
   FM_WATCHES_ERROR=$short
   [ "$FM_WATCHES_PR_HEAD" = "$3" ] && [ "$FM_WATCHES_PR_BASE" = "$4" ] || return 1
-  [ "$(jq length "$5")" = "$FM_WATCHES_PR_COUNT" ] || return 1
+  got=$(jq length "$5")
+  FM_WATCHES_ERROR="$short ($got of $FM_WATCHES_PR_COUNT)"
+  [ "$got" = "$FM_WATCHES_PR_COUNT" ] || return 1
   FM_WATCHES_ERROR=
 }
