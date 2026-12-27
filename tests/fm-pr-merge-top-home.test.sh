@@ -475,16 +475,25 @@ test_plain_green_merge_is_unchanged_while_top_is_away() {
 }
 
 test_plain_green_merge_asks_nothing_wider() {
-  make_case plain-green-broken-binding
-  printf 'not-a-binding\n' > "$MATE/.fm-secondmate-parent"
-  assert_plain_merge "broken binding"
   make_case plain-green-remote
   bind_home "$MATE" remote
   assert_plain_merge "remote parent"
   make_case plain-green-linked-record
   spoil_record "$MATE" dangling-link
   assert_plain_merge "own record a dangling link"
-  pass "a plain green merge does not depend on what only the five ways ask"
+  pass "a plain green merge does not depend on what only the attended-only ways ask"
+}
+
+# The home that cannot be found may keep a watch on this pull request.
+test_plain_green_merge_refuses_a_broken_binding() {
+  make_case plain-green-broken-binding
+  printf 'not-a-binding\n' > "$MATE/.fm-secondmate-parent"
+  run_merge "$MATE" "$PR_URL"
+  [ "$RC" -ne 0 ] || fail "broken binding: the merge was not refused"
+  assert_no_grep "gh pr merge" "$CASE/forge.log" "broken binding: a merge command ran"
+  assert_grep "the watches of this machine cannot be listed: cannot resolve the root Firstmate home" \
+    "$CASE/stderr" "broken binding: the refusal does not say why"
+  pass "a plain green merge refuses when the way to the homes above it is broken"
 }
 
 if [ "$#" -gt 0 ]; then
@@ -514,5 +523,6 @@ else
     test_top_quiet_accepts_every_way \
     test_main_home_reads_only_its_own_record \
     test_plain_green_merge_is_unchanged_while_top_is_away \
-    test_plain_green_merge_asks_nothing_wider
+    test_plain_green_merge_asks_nothing_wider \
+    test_plain_green_merge_refuses_a_broken_binding
 fi

@@ -24,10 +24,11 @@
 #   to the trigger before them.
 #   <verdict> is --read or --not-applicable, with --text <line>.
 #
-# What this does not do: it blocks no merge yet; nothing here stops a program
-# that means to get past it, since every home runs as the same user; and the
-# watches of a home on another machine are not seen here. The record's format and
-# limits, and the three forms of a watched path, are in bin/fm-watches-lib.sh.
+# What this does not do: it stops only a merge through bin/fm-pr-merge.sh, whose
+# header owns that refusal; nothing here stops a program that means to get past
+# it, since every home runs as the same user; and the watches of a home on
+# another machine are not seen here. The record's format and limits, and the
+# three forms of a watched path, are in bin/fm-watches-lib.sh.
 #
 # add writes data/watches/<id>.json and one backlog row, watch-<id>, held parked
 # until the review date and tagged to the topic. --seen is the last commit that

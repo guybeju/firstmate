@@ -1325,7 +1325,7 @@ test_skipped_homes_are_named_and_forge_calls_only_read() {
   ok "$home" list
   assert_contains "$OUT" "not seen from here: far" "list hides the homes it cannot see"
   ok "$home" --help
-  assert_contains "$OUT" "it blocks no merge yet" "the help does not say what is missing"
+  assert_contains "$OUT" "it stops only a merge through bin/fm-pr-merge.sh" "the help does not say what is missing"
   assert_no_grep BAD "$GH_DIR/all" "a forge call was not a plain GET"
   assert_grep "api --method GET --hostname github.com repos/acme/widgets/" "$GH_DIR/all" "no forge call was recorded"
   pass "list names the homes it cannot see, and every forge call was a GET"

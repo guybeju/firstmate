@@ -16,6 +16,7 @@
 #   fm-pr-merge.sh <task-id> <pr-url> [--attended-override] [--update-branch]
 #     [--expected-head <full-sha>]
 #     [--allow-red <check>] [--allow-missing <check>] [--allow-no-pipeline]
+#     [--allow-watch <home>/<watch-id>]
 #     [-- <forge merge flags>]
 #   fm-pr-merge.sh -h | --help
 #
@@ -208,16 +209,44 @@
 # retains the lock until the accepted merge authority is persisted against the
 # still-matching task metadata.
 #
-# ATTENDED-ONLY. Five ways to merge are for a captain who is present:
-# --allow-red, --allow-missing, --allow-no-pipeline, GitHub --auto, and GitLab
-# auto-merge, asked for by flag or already set on the merge request. They are
+# STANDING WATCHES. A watch is a record in a home's data/watches/ that names a
+# change which has to be read (bin/fm-watches-lib.sh owns the record, the search
+# for the homes and the comparison). A merge is refused while a watch of any home
+# on this machine covers the pull request and the home that keeps the watch has
+# not cleared the exact head that is to be merged. That is decided from the
+# watch's triggers and clears and from the pull request's own list of changed
+# files, never from a hit that the periodic check did or did not write down.
+# The records are read after the captain-hold check, the forge is asked after the
+# live checks, and again for the head that a branch update made. Without a record
+# about this repository and branch, or this pull request, the forge is asked
+# nothing more. A home, a record or a list of files that cannot be read in full
+# refuses, whatever the merge is about, and no flag waives that. A home on another
+# machine cannot be read from here, and one line names it. A cleared head is
+# pinned as --expected-head pins one, so --update-branch ends in a refusal and the
+# new head needs a new clear. --auto is refused wherever a watch covers the branch
+# or names the pull request, because an armed merge can land a later commit.
+# config/watch-block-off in the top home, a regular file, switches all of this off,
+# and each merge then says so. Only the captain's word creates it.
+# --allow-watch <home>/<watch-id>, given once, lets one watch through for one
+# merge; <home> is main or the secondmate's id. It is for a session in which the
+# captain's own message names that pull request and that watch. Words that another
+# firstmate passes on do not count: without such a message the captain types the
+# command in that home's own window, or merges on GitHub. It is attended-only as
+# below, so the top home's away record counts too. Before the forge gets a write,
+# one line with the time, task, pull request, head and watch goes to this home's
+# data/watch-overrides.jsonl; when that fails the merge is refused. The line says
+# that the merge was allowed, not that it landed, and the watch stays open.
+#
+# ATTENDED-ONLY. Six ways to merge are for a captain who is present:
+# --allow-red, --allow-missing, --allow-no-pipeline, --allow-watch, GitHub --auto,
+# and GitLab auto-merge, asked for by flag or already set on the merge request. They are
 # refused while the away-posture record exists in this home or in the top home
 # above it, and when that cannot be known: a record is damaged, a link, or
 # otherwise unreadable, the parent binding is missing or broken, or a parent home
 # is on another machine.
 # fm_afk_contract_captain_present (bin/fm-afk-contract.sh) owns that answer. It is
 # asked before the forge is, and again at the last read before the merge
-# command. A merge that uses none of the five never asks it: that one depends on
+# command. A merge that uses none of the six never asks it: that one depends on
 # this home's own record alone, as the paragraph above describes.
 #
 # Extra args must not include --repo or -R in any form, including a bundled
@@ -236,7 +265,7 @@
 # explicit captain instruction and never skips the live green check, the
 # away-record read, or a captain hold.
 #
-# Usage: fm-pr-merge.sh <task-id> <pr-url> [--attended-override] [--update-branch] [--expected-head <full-sha>] [--allow-red <check-name>] [--allow-missing <check-name>] [--allow-no-pipeline] [-- <extra forge merge args>]
+# Usage: fm-pr-merge.sh <task-id> <pr-url> [--attended-override] [--update-branch] [--expected-head <full-sha>] [--allow-red <check-name>] [--allow-missing <check-name>] [--allow-no-pipeline] [--allow-watch <home>/<watch-id>] [-- <extra forge merge args>]
 #
 # On GitLab, this script confirms the MR is actually merged before reporting it;
 # an auto-merge-queued or unconfirmed request leaves the poll armed and records
@@ -313,12 +342,19 @@ if [ "$PROVIDER" = gerrit ]; then
   exit 2
 fi
 shift 2
+
+watch_name_valid() {  # <home>/<watch-id>
+  local LC_ALL=C
+  [[ "$1" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*/[a-z0-9][a-z0-9-]*$ ]]
+}
+
 ATTENDED_OVERRIDE=false
 UPDATE_BRANCH=false
 ALLOW_NO_PIPELINE=false
 ALLOW_RED=()
 ALLOW_MISSING=()
 EXPECTED_HEAD=
+ALLOW_WATCH=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --attended-override)
@@ -363,6 +399,16 @@ while [ "$#" -gt 0 ]; do
       ;;
     --allow-no-pipeline=*)
       echo "error: --allow-no-pipeline takes no value" >&2
+      exit 2
+      ;;
+    --allow-watch)
+      [ -z "$ALLOW_WATCH" ] || { echo "error: --allow-watch may be specified only once" >&2; exit 2; }
+      watch_name_valid "${2:-}" || { echo "error: --allow-watch requires <home>/<watch-id>" >&2; exit 2; }
+      ALLOW_WATCH=$2
+      shift 2
+      ;;
+    --allow-watch=*)
+      echo "error: --allow-watch requires a separate <home>/<watch-id> argument" >&2
       exit 2
       ;;
     --expected-head)
@@ -655,6 +701,10 @@ META="$STATE/$ID.meta"
 
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
+# shellcheck source=bin/fm-watches-lib.sh
+. "$SCRIPT_DIR/fm-watches-lib.sh"
+# That library sources bin/fm-pr-lib.sh, which clears the parsed identity.
+fm_pr_url_parse "$URL"
 # Role partition: merging is MAIN-owned while attended; the Pi supervision
 # branch reports the green PR and never merges (contract: bin/fm-lease-lib.sh;
 # no-op in homes without a branch actor). While the away-posture record exists
@@ -679,7 +729,9 @@ MERGE_EXPECTED_SPAWN_GEN=$FM_BACKLOG_META_SPAWN_GEN
 
 MERGE_CONTROL_LOCK=
 MERGE_META_LOCK=
+WATCH_WORK=
 merge_control_cleanup() {
+  [ -z "$WATCH_WORK" ] || { rm -f -- "$WATCH_WORK"/*; rmdir -- "$WATCH_WORK"; } || true
   [ -z "$MERGE_META_LOCK" ] || fm_lock_release "$MERGE_META_LOCK" || true
   fm_afk_contract_lock_release || true
   [ -z "$MERGE_CONTROL_LOCK" ] || fm_lock_release "$MERGE_CONTROL_LOCK" || true
@@ -1588,6 +1640,113 @@ require_released_captain_hold() {
   esac
 }
 
+# --- standing watches (the header's STANDING WATCHES) ------------------------
+
+WATCH_RECORDS=
+WATCH_WAIVED=false
+WATCH_PINNED=false
+
+watch_refused() {  # <reason>
+  echo "error: PR merge refused - $1" >&2
+  return 1
+}
+
+# The local step: read the watches of every home on this machine.
+read_watches() {
+  local off
+  if fm_watches_top_home; then
+    off="$FM_WATCHES_TOP/config/watch-block-off"
+    if [ -f "$off" ]; then
+      echo "note: the watch block is off ($(fm_watches_quote "$off" 4096))" >&2
+      return 0
+    fi
+  fi
+  fm_watches_read_all || { watch_refused "$FM_WATCHES_ERROR"; return 1; }
+  WATCH_RECORDS=$FM_WATCHES_RECORDS
+  if [ "${#FM_WATCHES_SKIPPED[@]}" -gt 0 ]; then
+    printf 'note: watches of homes on other machines are not read from here:%s\n' \
+      "$(printf ' %s;' "${FM_WATCHES_SKIPPED[@]}")" >&2
+  fi
+}
+
+compare_watches() {  # <files, or empty>
+  fm_watches_match "$WATCH_RECORDS" "$PR_HOST/$PR_PATH" "$FM_PR_GITHUB_BASE" "$URL" \
+    "$FM_PR_MERGE_HEAD" "$1" || watch_refused "$FM_WATCHES_ERROR"
+}
+
+# The step with the forge: refuse unless every watch on this pull request is
+# cleared at the verified head, or is the one that --allow-watch names.
+require_cleared_watches() {
+  local covering
+  WATCH_WAIVED=false
+  [ -n "$WATCH_RECORDS" ] || return 0
+  compare_watches "" || return 1
+  [ "$FM_WATCHES_RESULT" != no-record ] || return 0
+  if [ "$FM_PR_GITHUB_AUTO_REQUESTED" = true ]; then
+    watch_refused "auto-merge is refused for $URL: a standing watch covers its base branch or names it, and an armed merge can land a later commit that nobody compared; merge it without --auto"
+    return 1
+  fi
+  if [ "$FM_WATCHES_RESULT" = files-needed ]; then
+    covering=$FM_WATCHES_COVERING
+    [ -n "$WATCH_WORK" ] || WATCH_WORK=$(mktemp -d "${TMPDIR:-/tmp}/fm-pr-merge-watches.XXXXXX") \
+      || { watch_refused "no temporary folder could be made for the changed files"; return 1; }
+    FM_WATCHES_DEADLINE=$(($(date +%s) + 60))
+    fm_watches_pr_files "$PR_HOST/$PR_PATH" "$PR_NUMBER" "$FM_PR_MERGE_HEAD" "$FM_PR_GITHUB_BASE" "$WATCH_WORK/files" \
+      || { watch_refused "$FM_WATCHES_ERROR, and $covering watches cover this branch"; return 1; }
+    compare_watches "$WATCH_WORK/files" || return 1
+  fi
+  [ "$FM_WATCHES_RESULT" != no-match ] || return 0
+  judge_watches || return 1
+  # What was cleared or waived is this head only.
+  EXPECTED_HEAD=$FM_PR_MERGE_HEAD
+  WATCH_PINNED=true
+}
+
+# Judge FM_WATCHES_MATCHES. A home's name need not be unique, so --allow-watch
+# waives nothing when two homes keep a watch under the name that it gives.
+judge_watches() {
+  local answer refusals
+  # shellcheck disable=SC2016 # A jq program.
+  answer=$(jq -r --arg allow "$ALLOW_WATCH" --arg head "$FM_PR_MERGE_HEAD" --arg repo "$PR_HOST/$PR_PATH" \
+    "$FM_WATCHES_JQ"'
+      map(select("\(.home)/\(.id)" == $allow)) as $named
+      | ([$named[].dir] | unique | length) as $homes
+      | map(select(.cleared | not)) as $open
+      | (if $homes == 1 then $open - $named else $open end) as $left
+      | (($open | length) > ($left | length)),
+        ($left[] | "  - watch \(.home)/\(.id), trigger \(.k), is not cleared at head \($head)",
+          (if .files == [] then empty else "    changed: \(.files[:5] | map(quoted) | join(", "))"
+            + (if (.files | length) > 5 then " and \((.files | length) - 5) more" else "" end) end),
+          (if .last == null then empty else "    last clear for this pull request: \(.last) "
+            + "(https://\($repo)/compare/\(.last)...\($head))" end),
+          "    kept in \(.dir | ascii); ask that home to read this change and clear it",
+          "    --allow-watch \(.home)/\(.id) is only for the captain\u0027s own word "
+            + "that names this pull request and this watch"),
+        (if $left == [] or $homes < 2 then empty
+         else "  - --allow-watch \($allow) names watches of \($homes) homes, so it waives none" end)
+    ' <<< "$FM_WATCHES_MATCHES" 2>/dev/null) \
+    || { watch_refused "the watches on this pull request could not be judged"; return 1; }
+  WATCH_WAIVED=${answer%%$'\n'*}
+  refusals=${answer#"$WATCH_WAIVED"}
+  [ -n "$refusals" ] || return 0
+  printf 'error: refusing to merge %s%s\n' "$URL" "$refusals" >&2
+  return 1
+}
+
+# Write the use of --allow-watch down before the forge gets a write.
+record_watch_override() {
+  local log="${FM_DATA_OVERRIDE:-$FM_HOME/data}/watch-overrides.jsonl" line
+  [ "$WATCH_WAIVED" = true ] || return 0
+  # shellcheck disable=SC2016 # A jq program.
+  if line=$(jq -cn --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg task "$ID" --arg pr "$URL" \
+    --arg head "$FM_PR_MERGE_HEAD" --arg watch "$ALLOW_WATCH" '$ARGS.named') \
+    && [ ! -L "$log" ] && { [ -f "$log" ] || [ ! -e "$log" ]; } \
+    && (umask 077; printf '%s\n' "$line" >> "$log") 2>/dev/null; then
+    return 0
+  fi
+  watch_refused "the use of --allow-watch could not be written down in $(fm_watches_quote "$log" 4096)"
+}
+
 FM_PR_MERGE_AUTHORITY=
 # The authority read. bin/fm-merge-authority-lib.sh owns what the away-posture
 # record's presence means; this function owns what a merge run may do about it,
@@ -1653,6 +1812,10 @@ require_current_away_authority() {
   if [ "$ALLOW_NO_PIPELINE" = true ]; then
     require_captain_present_for --allow-no-pipeline \
       "a GitLab merge requires a successful head pipeline" || return 2
+  fi
+  if [ -n "$ALLOW_WATCH" ]; then
+    require_captain_present_for --allow-watch \
+      "a watch must be cleared by the home that keeps it" || return 2
   fi
 }
 
@@ -1868,6 +2031,7 @@ require_current_away_authority || away_status=$?
 require_recorded_pr_identity || exit 1
 record_pr_metadata || exit 1
 require_released_captain_hold || exit 1
+read_watches || exit 1
 
 # Accepted confused-agent-grade limitation, as in bin/fm-lease-lib.sh, not an
 # oversight: if this lock-owning shell dies while its gh or glab child lives,
@@ -1911,6 +2075,7 @@ case "$PROVIDER" in
       fi
       exit 1
     fi
+    require_cleared_watches || exit 1
     # The away record is locked first, so this last presence and authority read
     # and the forge command below share one live-owner critical section.
     hold_away_record_for_merge || exit 1
@@ -1923,8 +2088,13 @@ case "$PROVIDER" in
         echo "error: $URL is behind its base; updating its source branch requires explicit --update-branch consent on this authorized merge request (the update remains if new checks prevent merging)" >&2
         exit 1
       fi
+      [ "$WATCH_PINNED" = false ] \
+        || echo "note: updating the branch makes a new head, which needs a new clear of its watches" >&2
+      record_watch_override || exit 1
       github_update_behind_branch || exit 1
+      require_cleared_watches || exit 1
     fi
+    record_watch_override || exit 1
     merge_status=0
     merge_output=$(gh pr merge "$PR_NUMBER" --repo "$PR_OWNER/$PR_REPO" \
       --match-head-commit "$FM_PR_MERGE_HEAD" \
@@ -1973,6 +2143,7 @@ case "$PROVIDER" in
     # in between is refused by GitLab instead of merged unverified. --yes only
     # skips the interactive confirmation, which no supervised run can answer;
     # the conditions above are what authorize the merge.
+    require_cleared_watches || exit 1
     # The away record is locked first, so this last presence and authority read
     # and the forge command below share one live-owner critical section.
     hold_away_record_for_merge || exit 1
@@ -1984,6 +2155,7 @@ case "$PROVIDER" in
     if [ "$FM_PR_AWAY_POSTURE" = true ]; then
       gitlab_merge_args=(--auto-merge=false)
     fi
+    record_watch_override || exit 1
     GITLAB_HOST="$FM_PR_HOST" glab mr merge "$PR_NUMBER" -R "$PROJECT_URL" \
       --sha "$FM_PR_MERGE_HEAD" --yes "$@" "${gitlab_merge_args[@]+"${gitlab_merge_args[@]}"}" || merge_status=$?
     if [ "$merge_status" -ne 0 ]; then
@@ -2005,12 +2177,14 @@ case "$PROVIDER" in
     forgejo_method=$(caller_merge_method "$@")
     [ -n "$forgejo_method" ] || forgejo_method=$(forgejo_default_merge_style) || exit 1
     forgejo_verify_mergeable || exit 1
+    require_cleared_watches || exit 1
     # The away record is locked first, so this last presence and authority
     # read and the forge command below share one live-owner critical section.
     hold_away_record_for_merge || exit 1
     away_status=0
     require_current_away_authority || away_status=$?
     [ "$away_status" -eq 0 ] || exit "$away_status"
+    record_watch_override || exit 1
     # head_commit_id binds the merge to the head this run verified: Forgejo's
     # REST API rejects a mismatched value with "head out of date" (verified
     # against a real instance), matching --match-head-commit/--sha above. tea
