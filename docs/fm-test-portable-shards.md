@@ -15,12 +15,14 @@ In those two runs the first attempt of lane 2 was cancelled at its 30-minute cap
 `tests/fm-captain-hold-lifecycle.test.sh` gained cases between the fourth run, which holds its slowest sample, and the fifth, so its 832738 ms hint can be low for a slow runner.
 `tests/fm-backend-t3code.test.sh` and `tests/fm-t3-mcp.test.sh` run in the portable parallel lanes: every case id the backend suite spawns carries a per-run suffix and its cleanup removes only the `/tmp/fm-<id>` directories that run created, and both suites passed running concurrently with each other and beside another parallel suite (see [`fm-test-isolation-proof.md`](fm-test-isolation-proof.md)).
 
+Two parallel hints are newer: `tests/fm-backend-t3code.test.sh` (245425 ms) and `tests/fm-brief.test.sh` (17111 ms) gained cases, and each hint is the slowest passing sample since then, from runs [52122458977](https://github.com/guybeju/firstmate/actions/runs/52122458977) and [52116548280](https://github.com/guybeju/firstmate/actions/runs/52116548280).
+
 The serial hint table was refreshed on 2026-11-27 from the `FM_TEST_END` log markers of five `carry-hosted-tests.yml` runs on `ubuntu-24.04` runners: [45951146769](https://github.com/guybeju/firstmate/actions/runs/45951146769), [45947430950](https://github.com/guybeju/firstmate/actions/runs/45947430950), [45942599849](https://github.com/guybeju/firstmate/actions/runs/45942599849), [45942599831](https://github.com/guybeju/firstmate/actions/runs/45942599831), and [45240120207](https://github.com/guybeju/firstmate/actions/runs/45240120207).
 That workflow uploads no timing artifact, so the job logs are the only source.
 Each serial hint is the slowest passing `duration_ms` per script across those runs.
 None of the five runs was green as a whole, and in three of them serial shard 4 was cancelled at its 30-minute cap, so its scripts after the cancellation point have samples only from the other two runs.
 One file's passing duration varied by up to about 1.8x between these runs, which is why per-file maxima rather than medians are the packing weights.
-Nine serial hints are exceptions.
+Fourteen serial hints are exceptions.
 `tests/fm-pr-merge-top-home.test.sh` (88934 ms) is newer than those runs, and its hint is the slowest of three passing samples, from run [51636675471](https://github.com/guybeju/firstmate/actions/runs/51636675471); runs [51564997281](https://github.com/guybeju/firstmate/actions/runs/51564997281) and [51581770722](https://github.com/guybeju/firstmate/actions/runs/51581770722) had 70301 and 74826 ms.
 `tests/fm-watches.test.sh` (164946 ms) is newer than those runs, and its hint is its one passing sample since it gained the cases on files and commands, from run [52071820023](https://github.com/guybeju/firstmate/actions/runs/52071820023).
 `tests/fm-pr-merge-watches.test.sh` (157792 ms) is newer than those runs, and its hint is the slower of two passing samples, from run [52060675323](https://github.com/guybeju/firstmate/actions/runs/52060675323); run [52071820023](https://github.com/guybeju/firstmate/actions/runs/52071820023), with two more cases, had 157674 ms.
@@ -28,6 +30,9 @@ Nine serial hints are exceptions.
 `tests/fm-test-run.test.sh` (437766 ms) moved here from the parallel lanes on 2026-12-21, and its hint comes from the five runs of the parallel refresh.
 `tests/fm-harness-liveness-drift-live-e2e.test.sh` (1309 ms) and `tests/fm-secondmate-busy-contract-live-e2e.test.sh` (90000 ms) failed in every one of those runs, so they keep their earlier hints, which are above every failed sample.
 `tests/fm-captain-hold-top-home.test.sh` (49038 ms) is newer than those runs, and its hint is its one passing sample, from run [51592129453](https://github.com/guybeju/firstmate/actions/runs/51592129453) of 2026-12-24.
+`tests/fm-folder-programs.test.sh` (12563 ms) and `tests/fm-lavish.test.sh` (246 ms) are newer than those runs, and each hint is the slowest of three passing samples, from runs [52110886665](https://github.com/guybeju/firstmate/actions/runs/52110886665), [52116548280](https://github.com/guybeju/firstmate/actions/runs/52116548280), and [52122458977](https://github.com/guybeju/firstmate/actions/runs/52122458977).
+The first of them gained five cases after its slowest sample.
+`tests/fm-secondmate-safety.test.sh` (132412 ms), `tests/fm-spawn-herdr-lease.test.sh` (23614 ms), and `tests/fm-backend-orca.test.sh` (29662 ms) changed after those runs, and each hint is the slowest of the same three samples.
 The native-Windows-only `tests/fm-pi-windows-shell-invocation.test.sh` retains its separate 5121 ms measurement from 2026-09-06T21:02Z instead of a portable capability skip.
 An existing live-capability skip is a portable-runner measurement, not a timing claim for the unavailable live integration.
 Observed maxima provide conservative packing weights, not an upper bound on future durations.

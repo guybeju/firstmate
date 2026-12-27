@@ -560,8 +560,8 @@ portable_parallel_weight_hints() {
   cat <<'EOF'
 tests/fm-arm-pretool-check.test.sh 33828
 tests/fm-backend-herdr.test.sh 49036
-tests/fm-backend-t3code.test.sh 237898
-tests/fm-brief.test.sh 14502
+tests/fm-backend-t3code.test.sh 245425
+tests/fm-brief.test.sh 17111
 tests/fm-captain-hold-lifecycle.test.sh 832738
 tests/fm-cd-pretool-check.test.sh 26683
 tests/fm-composer-ghost.test.sh 2973
@@ -746,7 +746,7 @@ tests/fm-backend-hc-appdetect-smoke.test.sh 175
 tests/fm-backend-hc-liveness-live-e2e.test.sh 172
 tests/fm-backend-hc-smoke.test.sh 208
 tests/fm-backend-hc.test.sh 3381
-tests/fm-backend-orca.test.sh 29199
+tests/fm-backend-orca.test.sh 29662
 tests/fm-backend-paseo-smoke.test.sh 37
 tests/fm-backend-paseo.test.sh 7639
 tests/fm-backend-rex-composer-live-e2e.test.sh 170
@@ -817,6 +817,7 @@ tests/fm-fleet-ledger.test.sh 23085
 tests/fm-fleet-snapshot-contribution-input.test.sh 312
 tests/fm-fleet-snapshot-view.test.sh 23909
 tests/fm-fleet-sync.test.sh 40373
+tests/fm-folder-programs.test.sh 12563
 tests/fm-forge-detect.test.sh 388
 tests/fm-fork-free-helpers.test.sh 970
 tests/fm-gate-refuse.test.sh 12982
@@ -858,6 +859,7 @@ tests/fm-lane-capacity-integration.test.sh 41711
 tests/fm-lane-vitals.test.sh 775
 tests/fm-launch-prompt-signals-live-e2e.test.sh 139
 tests/fm-lavish-url.test.sh 25191
+tests/fm-lavish.test.sh 246
 tests/fm-lint-workflows.test.sh 1605
 tests/fm-live-gate.test.sh 14492
 tests/fm-live-lab-isolation.test.sh 4119
@@ -944,7 +946,7 @@ tests/fm-secondmate-lifecycle-e2e.test.sh 15102
 tests/fm-secondmate-liveness.test.sh 30810
 tests/fm-secondmate-reconcile.test.sh 71893
 tests/fm-secondmate-restart.test.sh 83404
-tests/fm-secondmate-safety.test.sh 117042
+tests/fm-secondmate-safety.test.sh 132412
 tests/fm-secondmate-sync.test.sh 56140
 tests/fm-self-repo-role.test.sh 7569
 tests/fm-send-agy-confirm.test.sh 5975
@@ -967,7 +969,7 @@ tests/fm-spawn-compact-adviser-disable-remote.test.sh 89759
 tests/fm-spawn-compact-adviser-disable.test.sh 43888
 tests/fm-spawn-dispatch-profile.test.sh 531574
 tests/fm-spawn-external-review.test.sh 6689
-tests/fm-spawn-herdr-lease.test.sh 18039
+tests/fm-spawn-herdr-lease.test.sh 23614
 tests/fm-spawn-manual-pr-text.test.sh 7340
 tests/fm-spawn-orca-worktree.test.sh 59171
 tests/fm-spawn-pool-base-freshen.test.sh 179325
