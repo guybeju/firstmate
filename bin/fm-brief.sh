@@ -680,13 +680,15 @@ IFS= read -r -d '' SHARED_INFRA_RULE <<'EOF' || true
 EOF
 SHARED_INFRA_RULE=${SHARED_INFRA_RULE%$'\n'}
 
-# One shared string keeps the ship and scout shell-path rule identical.
+# One shared string keeps the ship and scout shell-path rule identical. A page
+# opened from the worktree would leave the user's browser there (bin/fm-lavish.sh).
 IFS= read -r -d '' SHARED_NO_CD_RULE <<'EOF' || true
 8. Never start a shell command with `cd`, and never run a search whose path depends on the current directory.
    Use absolute paths, `git -C <abs>`, or a `( cd <abs> && ... )` subshell.
    Pass this rule to every sub-agent you launch.
 EOF
-SHARED_NO_CD_RULE=${SHARED_NO_CD_RULE%$'\n'}
+SHARED_NO_CD_RULE="${SHARED_NO_CD_RULE%$'\n'}
+   To show a page, run \`$(shell_quote "$FM_ROOT/bin/fm-lavish.sh") <page.html>\`, never \`lavish-axi\` itself: it would leave the user's browser in your worktree."
 
 if [ -n "$BASE_BRANCH" ]; then
   SETUP_BASE="You are in a disposable git worktree of $REPO, at a detached HEAD on a clean copy of its base branch.
