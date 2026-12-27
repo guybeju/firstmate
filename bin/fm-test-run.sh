@@ -1030,7 +1030,7 @@ tests/fm-watch-wedge-cap-live.test.sh 285
 tests/fm-watch-wedge-cap-unconfigured-parity.test.sh 52693
 tests/fm-watch-wedge-cap.test.sh 444608
 tests/fm-watcher-lock.test.sh 135373
-tests/fm-watches.test.sh 105684
+tests/fm-watches.test.sh 164946
 tests/fm-worker-account-live-e2e.test.sh 213
 tests/fm-worker-account.test.sh 95289
 EOF
