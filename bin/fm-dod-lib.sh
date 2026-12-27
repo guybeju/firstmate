@@ -973,6 +973,18 @@ fm_dod_ready_note_url() {  # <note>
   printf '%s\n' "$url"
 }
 
+# The PR URL that a task's newest crew-declared status line reports as ready, or
+# nothing with a nonzero status.
+fm_dod_reported_pr_url() {  # <status-file>
+  local line url
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  line=$(last_crew_status_line "$1")
+  [ "$(status_line_verb "$line")" = "done" ] || return 1
+  url=$(fm_dod_ready_note_url "$(status_line_note "$line")") || return 1
+  fm_pr_url_parse "$url" || return 1
+  printf '%s\n' "$FM_PR_URL"
+}
+
 # 0 when the status log names <url>. A task's newest ready line replaces its
 # recorded PR only on this proof that the line is newer than that PR; a recorded
 # PR the log never named is the supervisor's own choice.
