@@ -116,6 +116,8 @@
 # infrastructure every lane shares - the no-mistakes daemon and the worktree pool
 # their own slot came from - so ship and scout cannot drift apart. A secondmate
 # charter omits it: that home allocates and returns slots for its own crewmates.
+# Both also carry one shared rule to use and end a browser session named after
+# the task, never the unnamed one that others share; a charter omits that too.
 # --mode, --forge, --shape, and --pr are refused on scout and secondmate scaffolds: a
 # scout's deliverable is a report rather than a merge, and a charter is not a
 # delivery contract.
@@ -680,6 +682,31 @@ IFS= read -r -d '' SHARED_INFRA_RULE <<'EOF' || true
 EOF
 SHARED_INFRA_RULE=${SHARED_INFRA_RULE%$'\n'}
 
+# The browser tool takes 1 to 64 characters of A-Za-z0-9._- as a session name and
+# reads "default" as the shared session. An id that fits, with room for a
+# further session's suffix, is the name; any other is shortened and carries its
+# checksum, so two long ids with one beginning do not share a session.
+browser_session_name() {  # <task-id>
+  local LC_ALL=C id=$1 safe
+  safe=${id//[!A-Za-z0-9._-]/-}
+  if [ "$safe" = "$id" ] && [ "${#id}" -le 60 ] && [ "$id" != default ]; then
+    printf '%s\n' "$id"
+  else
+    printf '%s-%s\n' "${safe:0:40}" "$(printf '%s' "$id" | cksum | cut -d' ' -f1)"
+  fi
+}
+BROWSER_SESSION=$(browser_session_name "$ID")
+
+# One shared string keeps the ship and scout browser rule identical, below rule
+# 3's forge variants. A session that is left running stays in the worktree and
+# stops its cleanup (bin/fm-folder-programs-lib.sh). The secondmate charter omits it.
+IFS= read -r -d '' SHARED_BROWSER_RULE <<EOF || true
+   Every \`chrome-devtools-axi\` command, a sub-agent's too, carries \`CHROME_DEVTOOLS_AXI_SESSION=$BROWSER_SESSION\`; a further session at the same time, or one whose port is already in use, is \`$BROWSER_SESSION-2\` and so on.
+   When the browser is no longer needed, and before you report done, run \`CHROME_DEVTOOLS_AXI_SESSION=$BROWSER_SESSION chrome-devtools-axi stop\`, and the same for each further name you used.
+   Never run \`stop\` without a name: that ends the browser that others share.
+EOF
+SHARED_BROWSER_RULE=${SHARED_BROWSER_RULE%$'\n'}
+
 # One shared string keeps the ship and scout shell-path rule identical. A page
 # opened from the worktree would leave the user's browser there (bin/fm-lavish.sh).
 IFS= read -r -d '' SHARED_NO_CD_RULE <<'EOF' || true
@@ -720,6 +747,7 @@ The report is the only thing that survives, so anything worth keeping must be in
 1. Never push to any remote and never open a PR.
 2. Stay inside this worktree; outside it, write only the report and status file below, except for the task's empty-inventory attestation through \`fm-captain-hold.sh complete --none\`, exactly as specified under Definition of done.
 3. Use gh-axi for GitHub operations and chrome-devtools-axi for browser operations.
+$SHARED_BROWSER_RULE
 4. Report status by appending one line:
    \`$STATUS_APPEND\`
    States: working, needs-decision, blocked, $PAUSED_VERB, done, failed.
@@ -791,6 +819,7 @@ $RULE1
    Outside the worktree, write only that task material and the status and steering-inbox records authorized below.
    Leave the worktree clean before reporting done.
 3. $FORGE_RULE_LINE
+$SHARED_BROWSER_RULE
 4. Report status by appending one line:
    \`$STATUS_APPEND\`
    States: working, needs-decision, blocked, $PAUSED_VERB, done, failed.

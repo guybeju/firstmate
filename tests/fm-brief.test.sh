@@ -1694,12 +1694,81 @@ test_crewmate_scaffolds_forbid_pool_administration() {
   pass "fm-brief.sh: every crewmate scaffold forbids administering the shared worktree pool"
 }
 
+# Prints one line for each part of the browser rule that a brief lacks: its own
+# session name, a further one, the stop by name, the warning. The browser tool
+# takes 1 to 64 characters of A-Za-z0-9._- and reads "default" as the session
+# that everybody shares.
+browser_rule_faults() {  # <brief> <label> [expected session name]
+  local brief=$1 label=$2 name
+  # shellcheck disable=SC2016 # Backticks are literal generated brief text.
+  name=$(sed -n 's/.*`CHROME_DEVTOOLS_AXI_SESSION=\([^ `]*\) chrome-devtools-axi stop`.*/\1/p' "$brief")
+  [ -n "$name" ] || echo "$label: no stop by name"
+  name=${name:-${3:-none}}
+  [ "$name" = "${3:-$name}" ] || echo "$label: the session is named $name"
+  [ "$name" != default ] || echo "$label: the session is the shared one"
+  printf '%s\n' "$name-99" | LC_ALL=C grep -Eqx '[A-Za-z0-9._-]{1,64}' \
+    || echo "$label: $name leaves no valid name for a further session"
+  grep -qF "carries \`CHROME_DEVTOOLS_AXI_SESSION=$name\`" "$brief" \
+    || echo "$label: commands do not carry the session name"
+  grep -qF "\`$name-2\`" "$brief" || echo "$label: no name for a further session"
+  # shellcheck disable=SC2016 # Backticks are literal generated brief text.
+  grep -qF 'Never run `stop` without a name' "$brief" || echo "$label: no warning against a bare stop"
+  ! sed 's/CHROME_DEVTOOLS_AXI_SESSION=[^ ]* chrome-devtools-axi stop//g' "$brief" \
+    | grep -F 'chrome-devtools-axi stop' || echo "$label: holds a stop without a name"
+}
+
+# Workers share one browser unless each command names a session, so a brief must
+# give every task a name of its own. 64 characters is the longest id
+# bin/fm-spawn.sh accepts; bin/fm-brief.sh also takes longer ids and other
+# characters.
+test_workers_end_their_own_browser_session() {
+  local home id args long faults names
+  home="$TMP_ROOT/browser-home"
+  mkdir -p "$home/data" "$home/config"
+  faults="$TMP_ROOT/browser-faults"
+  names="$TMP_ROOT/browser-names"
+  # shellcheck disable=SC2016 # Backticks are literal adapter text.
+  printf '%s\n' 'Run `review-tool upload --draft`.' > "$home/config/external-review.md"
+
+  while IFS='|' read -r id args; do
+    # shellcheck disable=SC2086 # The row's arguments must split into words.
+    FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" some-proj $args >/dev/null 2>&1 \
+      || fail "$id: fm-brief.sh $args should scaffold"
+    browser_rule_faults "$home/data/$id/brief.md" "$id" "$id" >> "$faults"
+  done <<'ROWS'
+browser-github-a1|--mode direct-PR
+browser-forgejo-a2|--mode direct-PR --forge forgejo
+browser-external-a3|--mode direct-PR --forge external
+browser-scout-a4|--scout
+ROWS
+
+  long=$(printf 'a%.0s' {1..60})
+  for id in "$long" "${long}bbbb" "${long}cccc" "$long$long" topic/x+y topic/x=y tâche-é1 default; do
+    FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" some-proj --scout >/dev/null 2>&1 \
+      || fail "$id: fm-brief.sh should scaffold"
+    browser_rule_faults "$home/data/$id/brief.md" "$id" >> "$faults"
+    grep -oE 'CHROME_DEVTOOLS_AXI_SESSION=[^ ]+ chrome-devtools-axi stop' \
+      "$home/data/$id/brief.md" >> "$names"
+  done
+  sort "$names" | uniq -d | sed 's/^/two task ids share one session: /' >> "$faults"
+
+  FM_SECONDMATE_CHARTER='Supervise the alpha domain.' \
+    FM_HOME="$home" "$ROOT/bin/fm-brief.sh" browser-mate-a5 --secondmate alpha >/dev/null 2>&1 \
+    || fail "fm-brief.sh --secondmate exited non-zero"
+  grep -E 'CHROME_DEVTOOLS_AXI_SESSION|chrome-devtools-axi stop' "$home/data/browser-mate-a5/brief.md" \
+    | sed 's/^/a secondmate charter holds the browser rule: /' >> "$faults"
+
+  [ ! -s "$faults" ] || fail "fm-brief.sh browser rule:"$'\n'"$(cat "$faults")"
+  pass "fm-brief.sh: ship and scout briefs end the worker's own browser session, by a name valid for every id"
+}
+
 test_script_parses
 test_no_heredoc_in_command_substitution
 test_help_includes_entire_header
 test_ship_modes_generate_clean_briefs
 test_forge_selection_renders_correct_cli
 test_forge_external_renders_the_review_rail
+test_workers_end_their_own_browser_session
 test_ship_mode_is_required_and_closed_set
 test_ship_mode_is_explicit_not_registry
 test_delivery_flags_are_refused_where_they_do_not_apply
