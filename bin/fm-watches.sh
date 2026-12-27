@@ -362,16 +362,16 @@ LOOK_PL='
 # with its number i and the word for it as now; one that got no word has "time" when
 # the time ran out, else "failed".
 look_at() {  # <max-bytes, or 0> <files>
-  local start left=10 rc=124 words=''
+  local start left=10 rc=124 answers=''
   start=$(date +%s)
   [ "$COMMAND" != check ] || left=$FILES_LEFT
   if [ "$left" -gt 0 ]; then
     rc=0
-    words=$(jq -r '.[].path' <<< "$2" \
+    answers=$(jq -r '.[].path' <<< "$2" \
       | fm_run_timed "$left" perl -e "$LOOK_PL" "$1" 2>/dev/null) || rc=$?
     FILES_LEFT=$((FILES_LEFT - ($(date +%s) - start)))
   fi
-  SEEN=$(jq -c --arg words "$words" --arg none "$(fm_timed_out "$rc" && echo time || echo failed)" \
+  SEEN=$(jq -c --arg words "$answers" --arg none "$(fm_timed_out "$rc" && echo time || echo failed)" \
     '($words | split("\n")) as $words | [to_entries[] | .value + {i: .key, now: ($words[.key] // $none)}]' <<< "$2")
 }
 
