@@ -1855,7 +1855,7 @@ names_this_pull_request() {
 hold_no_task_lock() {
   local name lock
   fm_watches_top_home || { no_task_merge_refused "$FM_WATCHES_ERROR"; return 1; }
-  name=$(printf '%s' "$PR_HOST/$PR_PATH/$PR_NUMBER" | tr '[:upper:]/' '[:lower:]_')
+  name=$(printf '%s' "$PR_HOST/$PR_PATH/$PR_NUMBER" | tr '[:upper:]' '[:lower:]' | tr / _)
   lock="$FM_WATCHES_TOP/state/.merge-no-task-$name.lock"
   fm_lock_acquire_wait "$lock" --refuse-unreapable \
     || { no_task_merge_refused "the lock $lock could not be taken"; return 1; }
